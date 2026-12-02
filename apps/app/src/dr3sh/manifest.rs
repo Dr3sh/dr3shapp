@@ -150,6 +150,14 @@ pub fn default_rules() -> Vec<ManifestRule> {
             policy: "ignore".to_string(),
         },
         ManifestRule {
+            pattern: "xaero/**".to_string(),
+            policy: "ignore".to_string(),
+        },
+        ManifestRule {
+            pattern: "xaero*/**".to_string(),
+            policy: "ignore".to_string(),
+        },
+        ManifestRule {
             pattern: "xaerowaypoints/**".to_string(),
             policy: "ignore".to_string(),
         },
