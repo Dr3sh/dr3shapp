@@ -94,8 +94,16 @@ pub fn default_rules() -> Vec<ManifestRule> {
             policy: "update_on_change".to_string(),
         },
         ManifestRule {
+            pattern: "shaderpacks/*.txt".to_string(),
+            policy: "ignore".to_string(),
+        },
+        ManifestRule {
             pattern: "shaderpacks/**".to_string(),
             policy: "update_on_change".to_string(),
+        },
+        ManifestRule {
+            pattern: "config/iris.properties".to_string(),
+            policy: "ignore".to_string(),
         },
         ManifestRule {
             pattern: "config/**".to_string(),
@@ -163,6 +171,10 @@ pub fn default_rules() -> Vec<ManifestRule> {
         },
         ManifestRule {
             pattern: "xaeroworldmap/**".to_string(),
+            policy: "ignore".to_string(),
+        },
+        ManifestRule {
+            pattern: "crazyphone/**".to_string(),
             policy: "ignore".to_string(),
         },
         ManifestRule {
