@@ -21,9 +21,11 @@ use dr3sh::{
     dr3sh_ack_migration_notice, dr3sh_activate_preload, dr3sh_cancel, dr3sh_cancel_download,
     dr3sh_check_instance_health, dr3sh_check_launcher_update,
     dr3sh_cleanup_deleted_instance, dr3sh_download_modpack, dr3sh_get_diagnostics,
-    dr3sh_get_network_time, dr3sh_get_preload_state, dr3sh_get_state, dr3sh_install_or_update,
-    dr3sh_link_existing_instance, dr3sh_lock_preload, dr3sh_migrate_local_state,
-    dr3sh_open_logs_folder, dr3sh_prepare_launch, dr3sh_repair, dr3sh_wait_for_instance_ready,
+    dr3sh_get_launcher_directories, dr3sh_get_network_time, dr3sh_get_preload_state,
+    dr3sh_get_state, dr3sh_install_or_update, dr3sh_link_existing_instance, dr3sh_lock_preload,
+    dr3sh_migrate_local_state, dr3sh_move_modpack_instance, dr3sh_open_logs_folder,
+    dr3sh_open_storage_folder, dr3sh_prepare_launch, dr3sh_repair, dr3sh_uninstall_modpack,
+    dr3sh_wait_for_instance_ready,
 };
 
 fn cleanup_dangling_profile_junctions() {
@@ -917,9 +919,89 @@ async fn set_restart_after_pending_update(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn handle_existing_instance_prompt() {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+        MessageBoxW,
+    };
+
+    if std::env::args_os().nth(1).is_some() {
+        return;
+    }
+
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let Some(exe_name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+
+    let current_pid = std::process::id();
+    let filter = format!("IMAGENAME eq {exe_name}");
+    let Ok(output) = std::process::Command::new("tasklist")
+        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .creation_flags(0x0800_0000)
+        .output()
+    else {
+        return;
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut other_pids: Vec<u32> = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('"') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split("\",\"").collect();
+        if cols.len() >= 2 {
+            let pid_str = cols[1].trim_matches('"');
+            if let Ok(pid) = pid_str.parse::<u32>()
+                && pid != current_pid
+            {
+                other_pids.push(pid);
+            }
+        }
+    }
+
+    if other_pids.is_empty() {
+        return;
+    }
+
+    let title: Vec<u16> = "Dr3sh App ya está abierto\0".encode_utf16().collect();
+    let message: Vec<u16> =
+        "Dr3sh App ya se encuentra en ejecución.\n\n¿Deseas cerrar la instancia anterior y abrir una nueva?\0"
+            .encode_utf16()
+            .collect();
+
+    let choice = unsafe {
+        MessageBoxW(
+            None,
+            windows_core::PCWSTR(message.as_ptr()),
+            windows_core::PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+
+    if choice == IDYES {
+        for pid in other_pids {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(0x0800_0000)
+                .output();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 // if Tauri app is called with arguments, then those arguments will be treated as commands
 // ie: deep links or filepaths for .mrpacks
 fn main() {
+    #[cfg(target_os = "windows")]
+    handle_existing_instance_prompt();
+
     dr3sh::logger::install_panic_hook();
     dr3sh::logger::prune_logs();
 
@@ -992,6 +1074,8 @@ fn main() {
             }
 
             if let Some(win) = app.get_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
                 let _ = win.set_focus();
             }
         }))
@@ -1185,6 +1269,10 @@ fn main() {
             dr3sh_get_preload_state,
             dr3sh_lock_preload,
             dr3sh_activate_preload,
+            dr3sh_uninstall_modpack,
+            dr3sh_get_launcher_directories,
+            dr3sh_open_storage_folder,
+            dr3sh_move_modpack_instance,
         ]);
 
     tracing::info!("Initializing app...");
@@ -1337,6 +1425,7 @@ fn main() {
                     }
                 }
             });
+            std::process::exit(0);
         }
         Err(e) => {
             tracing::error!("Error while running tauri application: {:?}", e);

@@ -16,7 +16,9 @@ import {
 	formatLoaderName,
 	requestDeleteConfirm,
 	requestInstallModpack,
+	requestMoveModpack,
 	getStageImageUrl,
+	formatServerCountdownShort,
 } from '@/composables/use-dr3sh-launcher'
 import {
 	useDr3shDownloader,
@@ -25,6 +27,13 @@ import {
 	getInstalledFolder,
 	hasServerOrRuntimeUpdate,
 	findMatchingInstance as findMatchingInstanceHelper,
+	preloadStatusesMap,
+	refreshAllPreloadStatuses,
+	lockPreloadedModpack,
+	activatePreloadForServer,
+	resolveUnifiedModpackAction,
+	deletingServerIds,
+	type UnifiedModpackAction,
 } from '@/composables/use-dr3sh-downloader'
 import { run, get_full_path } from '@/helpers/instance'
 import { get_by_instance_id } from '@/helpers/process.js'
@@ -110,6 +119,9 @@ const {
 	activeSettingsTab,
 	activeAccount,
 	isDeveloper,
+	maintenanceMode,
+	debugPreview,
+	globalNowMs,
 	refreshAccount,
 	resolveImageUrl,
 	isSidebarCollapsed,
@@ -128,10 +140,15 @@ function findMatchingInstance(server: Dr3shServer) {
 }
 
 function isServerInstalled(server: Dr3shServer): boolean {
+	if (deletingServerIds.value[server.id]) return false
 	const _map = installedVersionsMap.value
 	const hasVer = Boolean(getInstalledVersion(server.id))
 	const hasInst = Boolean(findMatchingInstance(server))
 	return hasInst && hasVer
+}
+
+function isServerPreloaded(server: Dr3shServer): boolean {
+	return Boolean(preloadStatusesMap.value[server.id]?.preloaded) && !isServerInstalled(server)
 }
 
 function hasServerUpdate(server: Dr3shServer): boolean {
@@ -163,25 +180,34 @@ const launchingServerIds = ref<Record<string, boolean>>({})
 const needsRepairMap = ref<Record<string, boolean>>({})
 let railStatusTimer: ReturnType<typeof setInterval> | null = null
 
-function getRailAction(server: Dr3shServer): 'running' | 'repair' | 'update' | 'download' | 'play' {
-	if (runningServerIds.value[server.id] || launchingServerIds.value[server.id]) {
-		return 'running'
-	}
-	if (!isServerInstalled(server)) {
-		return 'download'
-	}
-	if (needsRepairMap.value[server.id]) {
-		return 'repair'
-	}
-	if (hasServerUpdate(server)) {
-		return 'update'
-	}
-	return 'play'
+function getRailAction(server: Dr3shServer): UnifiedModpackAction {
+	return resolveUnifiedModpackAction({
+		server,
+		isDeveloper: Boolean(isDeveloper.value),
+		maintenanceMode: Boolean(maintenanceMode.value),
+		nowMs: globalNowMs.value,
+		isInstalled: isServerInstalled(server),
+		isRunning: Boolean(runningServerIds.value[server.id] || launchingServerIds.value[server.id]),
+		needsRepair: Boolean(needsRepairMap.value[server.id]),
+		hasUpdate: hasServerUpdate(server),
+		preloadStatus: preloadStatusesMap.value[server.id] ?? null,
+		forceMaintenance: Boolean(debugPreview.value.forceMaintenance),
+		forceButtonAction:
+			selectedId.value === server.id ? debugPreview.value.forceButtonAction : 'auto',
+	})
 }
 
 function isRailActionDisabled(server: Dr3shServer): boolean {
 	const action = getRailAction(server)
-	if (action === 'running') return true
+	if (
+		action === 'running' ||
+		action === 'maintenance' ||
+		action === 'disabled' ||
+		action === 'countdown' ||
+		action === 'preloaded'
+	) {
+		return true
+	}
 	if (isDownloading.value) return true
 	return false
 }
@@ -189,6 +215,20 @@ function isRailActionDisabled(server: Dr3shServer): boolean {
 function getRailActionTitle(server: Dr3shServer): string {
 	if (launchingServerIds.value[server.id]) return `Iniciando ${server.title}...`
 	const action = getRailAction(server)
+	const rawDate = server.release_date || preloadStatusesMap.value[server.id]?.release_date
+	const cd = formatServerCountdownShort(rawDate, globalNowMs.value)
+	if (action === 'maintenance') return 'Launcher en mantenimiento'
+	if (action === 'disabled') {
+		return server.disabled_message?.trim() || `${server.title} no está disponible`
+	}
+	if (action === 'preloaded') {
+		return cd ? `Precargado · Empieza en ${cd}` : 'Precargado · Esperando inicio del server'
+	}
+	if (action === 'preload') return `Precargar ${server.title}`
+	if (action === 'countdown') {
+		return cd ? `Inicio del server en ${cd}` : 'Esperando inicio del server'
+	}
+	if (action === 'activate') return `Activar y jugar a ${server.title}`
 	if (action === 'running') return `${server.title} ya está en ejecución`
 	if (action === 'download') return `Descargar ${server.title}`
 	if (action === 'repair') return `Reparar ${server.title}`
@@ -235,14 +275,35 @@ async function refreshRailStatuses() {
 
 	runningServerIds.value = nextRunning
 	needsRepairMap.value = nextRepair
+	void refreshAllPreloadStatuses(list)
 }
 
 async function handleRailAction(event: MouseEvent, server: Dr3shServer) {
 	event.stopPropagation()
+	selectServer(server.id)
 	if (isRailActionDisabled(server)) return
 
 	const action = getRailAction(server)
-	selectServer(server.id)
+
+	if (action === 'preload') {
+		const ver = getLatestVersionForServer(server)
+		if (!ver) return
+		try {
+			await downloadAndInstallModpack({
+				server,
+				version: ver,
+				bypassGate: true,
+				onSuccess: async (done) => {
+					await lockPreloadedModpack({ server, version: ver, done })
+					await instancesQuery.refetch()
+					await refreshRailStatuses()
+				},
+			})
+		} catch (e) {
+			console.warn('Sidebar preload failed:', e)
+		}
+		return
+	}
 
 	if (action === 'repair') {
 		const ver = getLatestVersionForServer(server)
@@ -289,6 +350,15 @@ async function handleRailAction(event: MouseEvent, server: Dr3shServer) {
 		return
 	}
 
+	if (isServerPreloaded(server) || action === 'activate') {
+		const ver = getLatestVersionForServer(server)
+		if (!ver) return
+		const ok = await activatePreloadForServer(server, ver, Boolean(isDeveloper.value))
+		if (!ok) return
+		await instancesQuery.refetch()
+		if (action === 'activate') return
+	}
+
 	const inst = findMatchingInstance(server)
 	if (!inst || !isServerInstalled(server)) return
 
@@ -297,10 +367,14 @@ async function handleRailAction(event: MouseEvent, server: Dr3shServer) {
 		if (!activeAccount.value) {
 			await refreshAccount()
 		}
+		if (!activeAccount.value) {
+			onProfileClick()
+			return
+		}
 		await invoke('dr3sh_prepare_launch', {
 			serverId: server.id,
-			isOffline: !activeAccount.value?.isMicrosoft,
-			offlineUsername: activeAccount.value?.name || 'Player',
+			isOffline: !activeAccount.value.isMicrosoft,
+			offlineUsername: activeAccount.value.name,
 			bypassGate: Boolean(isDeveloper.value),
 		})
 		await run(inst.id)
@@ -375,14 +449,35 @@ function getLatestVersionForServer(server: Dr3shServer) {
 		: versions.value.find((v) => v.server === server.id) || null
 }
 
-const contextPrimaryAction = computed<'running' | 'download' | 'repair' | 'update' | 'play'>(() => {
+const contextPrimaryAction = computed<UnifiedModpackAction>(() => {
 	if (!contextMenu.value) return 'play'
 	const srv = contextMenu.value.server
-	if (runningServerIds.value[srv.id] || launchingServerIds.value[srv.id]) return 'running'
-	if (!isServerInstalled(srv)) return 'download'
-	if (contextMenuNeedsRepair.value) return 'repair'
-	if (hasServerUpdate(srv)) return 'update'
-	return 'play'
+	return resolveUnifiedModpackAction({
+		server: srv,
+		isDeveloper: Boolean(isDeveloper.value),
+		maintenanceMode: Boolean(maintenanceMode.value),
+		nowMs: globalNowMs.value,
+		isInstalled: isServerInstalled(srv),
+		isRunning: Boolean(runningServerIds.value[srv.id] || launchingServerIds.value[srv.id]),
+		needsRepair: Boolean(needsRepairMap.value[srv.id] || contextMenuNeedsRepair.value),
+		hasUpdate: hasServerUpdate(srv),
+		preloadStatus: preloadStatusesMap.value[srv.id] ?? null,
+		forceMaintenance: Boolean(debugPreview.value.forceMaintenance),
+		forceButtonAction:
+			selectedId.value === srv.id ? debugPreview.value.forceButtonAction : 'auto',
+	})
+})
+
+const contextPrimaryDisabled = computed(() => {
+	const a = contextPrimaryAction.value
+	return (
+		isDownloading.value ||
+		a === 'running' ||
+		a === 'maintenance' ||
+		a === 'disabled' ||
+		a === 'countdown' ||
+		a === 'preloaded'
+	)
 })
 
 async function openSidebarContextMenu(event: MouseEvent, server: Dr3shServer) {
@@ -422,6 +517,13 @@ function closeContextMenu() {
 
 async function handleContextOpenFolder(server: Dr3shServer) {
 	closeContextMenu()
+	const savedFolder = getInstalledFolder(server.id)
+	if (savedFolder) {
+		try {
+			await invoke('dr3sh_open_storage_folder', { kind: 'custom', customPath: savedFolder })
+			return
+		} catch {}
+	}
 	const inst = findMatchingInstance(server)
 	if (inst) {
 		try {
@@ -432,18 +534,53 @@ async function handleContextOpenFolder(server: Dr3shServer) {
 	}
 }
 
-async function handleContextPrimaryAction(server: Dr3shServer) {
-	const action = contextPrimaryAction.value
+function handleContextMoveModpack(server: Dr3shServer) {
 	closeContextMenu()
 	selectServer(server.id)
-	if (action === 'running' || isDownloading.value) return
+	requestMoveModpack(server)
+}
+
+async function handleContextPrimaryAction(server: Dr3shServer) {
+	const action = contextPrimaryAction.value
+	const disabled = contextPrimaryDisabled.value
+	closeContextMenu()
+	selectServer(server.id)
+	if (disabled) return
 
 	if (action === 'download') {
 		requestInstallModpack(server)
 		return
 	}
 
-	if (action === 'play') {
+	if (action === 'preload') {
+		const ver = getLatestVersionForServer(server)
+		if (!ver) return
+		try {
+			await downloadAndInstallModpack({
+				server,
+				version: ver,
+				bypassGate: true,
+				onSuccess: async (done) => {
+					await lockPreloadedModpack({ server, version: ver, done })
+					await instancesQuery.refetch()
+					await refreshRailStatuses()
+				},
+			})
+		} catch (e) {
+			console.warn('Context menu preload failed:', e)
+		}
+		return
+	}
+
+	if (action === 'play' || action === 'activate') {
+		if (isServerPreloaded(server) || action === 'activate') {
+			const ver = getLatestVersionForServer(server)
+			if (!ver) return
+			const ok = await activatePreloadForServer(server, ver, Boolean(isDeveloper.value))
+			if (!ok) return
+			await instancesQuery.refetch()
+			if (action === 'activate') return
+		}
 		const inst = findMatchingInstance(server)
 		if (!inst || !isServerInstalled(server)) return
 		launchingServerIds.value = { ...launchingServerIds.value, [server.id]: true }
@@ -451,10 +588,14 @@ async function handleContextPrimaryAction(server: Dr3shServer) {
 			if (!activeAccount.value) {
 				await refreshAccount()
 			}
+			if (!activeAccount.value) {
+				onProfileClick()
+				return
+			}
 			await invoke('dr3sh_prepare_launch', {
 				serverId: server.id,
-				isOffline: !activeAccount.value?.isMicrosoft,
-				offlineUsername: activeAccount.value?.name || 'Player',
+				isOffline: !activeAccount.value.isMicrosoft,
+				offlineUsername: activeAccount.value.name,
 				bypassGate: Boolean(isDeveloper.value),
 			})
 			await run(inst.id)
@@ -533,6 +674,14 @@ function onResizerMouseUp() {
 watch([ownedServers, instances, isDownloading], () => {
 	void refreshRailStatuses()
 })
+
+watch(
+	ownedServers,
+	(list) => {
+		void refreshAllPreloadStatuses(list)
+	},
+	{ immediate: true },
+)
 
 function handleRailKeydown(e: KeyboardEvent) {
 	if (e.key === 'Escape' && contextMenu.value) {
@@ -723,21 +872,27 @@ onUnmounted(() => {
 						<span
 							class="server-status-pip"
 							:class="{
-								'is-update': hasServerUpdate(server),
-								'is-installed': isServerInstalled(server) && !hasServerUpdate(server),
-								'is-uninstalled': !isServerInstalled(server),
+								'is-disabled': getRailAction(server) === 'disabled' || getRailAction(server) === 'maintenance',
+								'is-preloaded': getRailAction(server) === 'preloaded' || getRailAction(server) === 'preload',
+								'is-countdown': getRailAction(server) === 'countdown',
+								'is-repair': getRailAction(server) === 'repair',
+								'is-update': getRailAction(server) === 'update',
+								'is-installed': isServerInstalled(server) && getRailAction(server) !== 'update' && getRailAction(server) !== 'repair' && getRailAction(server) !== 'disabled' && getRailAction(server) !== 'maintenance' && getRailAction(server) !== 'countdown' && getRailAction(server) !== 'preloaded',
+								'is-uninstalled': !isServerInstalled(server) && getRailAction(server) === 'download',
 							}"
 						/>
 
-						<!-- Unified Overlay Action Button (1:1 collapsed mode): Running / Download / Repair / Update / Play -->
+						<!-- Unified Overlay Action Button (1:1 collapsed mode) -->
 						<span
 							class="overlay-play-btn"
 							:class="{
 								'is-running': getRailAction(server) === 'running',
 								'is-download': getRailAction(server) === 'download',
+								'is-preload': getRailAction(server) === 'preload',
 								'is-update': getRailAction(server) === 'update',
 								'is-repair': getRailAction(server) === 'repair',
-								'is-busy': isRailActionDisabled(server) && getRailAction(server) !== 'running',
+								'is-locked': getRailAction(server) === 'maintenance' || getRailAction(server) === 'disabled' || getRailAction(server) === 'countdown' || getRailAction(server) === 'preloaded',
+								'is-busy': isRailActionDisabled(server) && getRailAction(server) !== 'running' && getRailAction(server) !== 'maintenance' && getRailAction(server) !== 'disabled' && getRailAction(server) !== 'countdown' && getRailAction(server) !== 'preloaded',
 							}"
 							role="button"
 							:tabindex="isRailActionDisabled(server) ? -1 : 0"
@@ -746,8 +901,24 @@ onUnmounted(() => {
 							@click.stop="handleRailAction($event, server)"
 						>
 							<span v-if="getRailAction(server) === 'running'" class="rail-running-dot" />
-							<svg v-else-if="getRailAction(server) === 'download'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
+							<svg v-else-if="getRailAction(server) === 'download' || getRailAction(server) === 'preload'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
 								<path d="M10 4v8.5m0 0-3.5-3.5M10 12.5l3.5-3.5M4.5 15.5h11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+							</svg>
+							<svg v-else-if="getRailAction(server) === 'preloaded'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
+								<rect x="4.5" y="9" width="11" height="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.8" />
+								<path d="M7 9V6.5a3 3 0 0 1 6 0V9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+							</svg>
+							<svg v-else-if="getRailAction(server) === 'countdown'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
+								<circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
+								<polyline points="10 6 10 10 13 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+							</svg>
+							<svg v-else-if="getRailAction(server) === 'maintenance'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
+								<path d="M10 2.5 3.5 5.5v4.8c0 4.1 2.8 7.6 6.5 8.7 3.7-1.1 6.5-4.6 6.5-8.7V5.5L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+								<path d="M10 7v4m0 3h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+							</svg>
+							<svg v-else-if="getRailAction(server) === 'disabled'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
+								<circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
+								<line x1="5" y1="5" x2="15" y2="15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
 							</svg>
 							<svg v-else-if="getRailAction(server) === 'repair'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5 fill-current">
 								<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l2-2a5.5 5.5 0 0 1-7.4 7.4l-6.2 6.2a1.8 1.8 0 0 1-2.6-2.6l6.2-6.2a5.5 5.5 0 0 1 7.4-7.4l-2.4 1.6Z" />
@@ -769,15 +940,17 @@ onUnmounted(() => {
 						</span>
 					</span>
 
-					<!-- Single Unified Action Button (expanded mode): Running / Download / Repair / Update / Play -->
+					<!-- Single Unified Action Button (expanded mode) -->
 					<span
 						class="rail-quick-play-btn"
 						:class="{
 							'is-running': getRailAction(server) === 'running',
 							'is-download': getRailAction(server) === 'download',
+							'is-preload': getRailAction(server) === 'preload',
 							'is-update': getRailAction(server) === 'update',
 							'is-repair': getRailAction(server) === 'repair',
-							'is-busy': isRailActionDisabled(server) && getRailAction(server) !== 'running',
+							'is-locked': getRailAction(server) === 'maintenance' || getRailAction(server) === 'disabled' || getRailAction(server) === 'countdown' || getRailAction(server) === 'preloaded',
+							'is-busy': isRailActionDisabled(server) && getRailAction(server) !== 'running' && getRailAction(server) !== 'maintenance' && getRailAction(server) !== 'disabled' && getRailAction(server) !== 'countdown' && getRailAction(server) !== 'preloaded',
 						}"
 						role="button"
 						:tabindex="isRailActionDisabled(server) ? -1 : 0"
@@ -786,8 +959,24 @@ onUnmounted(() => {
 						@click.stop="handleRailAction($event, server)"
 					>
 						<span v-if="getRailAction(server) === 'running'" class="rail-running-dot" />
-						<svg v-else-if="getRailAction(server) === 'download'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
+						<svg v-else-if="getRailAction(server) === 'download' || getRailAction(server) === 'preload'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
 							<path d="M10 4v8.5m0 0-3.5-3.5M10 12.5l3.5-3.5M4.5 15.5h11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+						</svg>
+						<svg v-else-if="getRailAction(server) === 'preloaded'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
+							<rect x="4.5" y="9" width="11" height="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.8" />
+							<path d="M7 9V6.5a3 3 0 0 1 6 0V9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+						</svg>
+						<svg v-else-if="getRailAction(server) === 'countdown'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
+							<circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
+							<polyline points="10 6 10 10 13 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+						</svg>
+						<svg v-else-if="getRailAction(server) === 'maintenance'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
+							<path d="M10 2.5 3.5 5.5v4.8c0 4.1 2.8 7.6 6.5 8.7 3.7-1.1 6.5-4.6 6.5-8.7V5.5L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+							<path d="M10 7v4m0 3h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+						</svg>
+						<svg v-else-if="getRailAction(server) === 'disabled'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5">
+							<circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
+							<line x1="5" y1="5" x2="15" y2="15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
 						</svg>
 						<svg v-else-if="getRailAction(server) === 'repair'" viewBox="0 0 20 20" aria-hidden="true" class="w-3.5 h-3.5 fill-current">
 							<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l2-2a5.5 5.5 0 0 1-7.4 7.4l-6.2 6.2a1.8 1.8 0 0 1-2.6-2.6l6.2-6.2a5.5 5.5 0 0 1 7.4-7.4l-2.4 1.6Z" />
@@ -805,7 +994,13 @@ onUnmounted(() => {
 				<div class="tooltip-box">
 					<div class="tooltip-title">{{ server.title }}</div>
 					<div class="tooltip-sub">
-						<span v-if="hasServerUpdate(server)" class="text-amber-400 font-bold">● Actualización disponible</span>
+						<span v-if="getRailAction(server) === 'maintenance'" class="text-slate-400 font-semibold">● En mantenimiento</span>
+						<span v-else-if="getRailAction(server) === 'disabled'" class="text-slate-400 font-semibold">● No disponible</span>
+						<span v-else-if="getRailAction(server) === 'preloaded'" class="text-sky-400 font-semibold">● Precargado · Esperando estreno</span>
+						<span v-else-if="getRailAction(server) === 'preload'" class="text-sky-400 font-semibold">● Precarga disponible</span>
+						<span v-else-if="getRailAction(server) === 'countdown'" class="text-slate-400 font-semibold">● Esperando estreno</span>
+						<span v-else-if="getRailAction(server) === 'repair'" class="text-rose-400 font-bold">● Requiere reparación</span>
+						<span v-else-if="getRailAction(server) === 'update'" class="text-amber-400 font-bold">● Actualización disponible</span>
 						<span v-else-if="isServerInstalled(server)" class="text-emerald-400 font-semibold">● Instalado y al día</span>
 						<span v-else class="text-slate-400">● Sin instalar</span>
 					</div>
@@ -865,12 +1060,12 @@ onUnmounted(() => {
 						<img :src="userAvatarUrl" alt="" class="skin-face-img" @error="handleAvatarError" />
 					</span>
 					<span class="profile-copy">
-						<b>{{ activeAccount?.name || 'Player' }}</b>
-						<small>{{ activeAccount?.isMicrosoft ? 'Microsoft' : 'Sin conexión' }}</small>
+						<b>{{ activeAccount?.name || 'Sin cuenta' }}</b>
+						<small>{{ activeAccount ? (activeAccount.isMicrosoft ? 'Microsoft' : 'Sin conexión') : 'Configurar cuenta' }}</small>
 					</span>
 				</button>
 				<div class="tooltip-box">
-					{{ activeAccount?.name || 'Player' }} ({{ activeAccount?.isMicrosoft ? 'Microsoft' : 'Sin conexión' }})
+					{{ activeAccount ? `${activeAccount.name} (${activeAccount.isMicrosoft ? 'Microsoft' : 'Sin conexión'})` : 'Sin cuenta configurada' }}
 				</div>
 			</div>
 		</div>
@@ -905,11 +1100,11 @@ onUnmounted(() => {
 				<button
 					type="button"
 					class="instance-menu-item primary-item"
-					:disabled="contextPrimaryAction === 'running' || isDownloading"
+					:disabled="contextPrimaryDisabled"
 					@click="handleContextPrimaryAction(contextMenu.server)"
 				>
 					<span v-if="contextPrimaryAction === 'running'" class="rail-running-dot" />
-					<svg v-else-if="contextPrimaryAction === 'download'" viewBox="0 0 20 20" aria-hidden="true">
+					<svg v-else-if="contextPrimaryAction === 'download' || contextPrimaryAction === 'preload'" viewBox="0 0 20 20" aria-hidden="true">
 						<path
 							d="M10 4v8.5m0 0-3.5-3.5M10 12.5l3.5-3.5M4.5 15.5h11"
 							fill="none"
@@ -918,6 +1113,22 @@ onUnmounted(() => {
 							stroke-linecap="round"
 							stroke-linejoin="round"
 						/>
+					</svg>
+					<svg v-else-if="contextPrimaryAction === 'preloaded'" viewBox="0 0 20 20" aria-hidden="true">
+						<rect x="4.5" y="9" width="11" height="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.8" />
+						<path d="M7 9V6.5a3 3 0 0 1 6 0V9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+					</svg>
+					<svg v-else-if="contextPrimaryAction === 'countdown'" viewBox="0 0 20 20" aria-hidden="true">
+						<circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
+						<polyline points="10 6 10 10 13 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+					</svg>
+					<svg v-else-if="contextPrimaryAction === 'maintenance'" viewBox="0 0 20 20" aria-hidden="true">
+						<path d="M10 2.5 3.5 5.5v4.8c0 4.1 2.8 7.6 6.5 8.7 3.7-1.1 6.5-4.6 6.5-8.7V5.5L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+						<path d="M10 7v4m0 3h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+					</svg>
+					<svg v-else-if="contextPrimaryAction === 'disabled'" viewBox="0 0 20 20" aria-hidden="true">
+						<circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
+						<line x1="5" y1="5" x2="15" y2="15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
 					</svg>
 					<svg v-else-if="contextPrimaryAction === 'repair'" viewBox="0 0 20 20" aria-hidden="true">
 						<path
@@ -941,13 +1152,23 @@ onUnmounted(() => {
 						{{
 							contextPrimaryAction === 'running'
 								? 'En ejecución'
-								: contextPrimaryAction === 'download'
-									? 'Descargar modpack'
-									: contextPrimaryAction === 'repair'
-										? 'Reparar instancia'
-										: contextPrimaryAction === 'update'
-											? 'Actualizar modpack'
-											: 'Jugar'
+								: contextPrimaryAction === 'maintenance'
+									? 'En mantenimiento'
+									: contextPrimaryAction === 'disabled'
+										? 'No disponible'
+										: contextPrimaryAction === 'preloaded'
+											? 'Precargado · Esperando'
+											: contextPrimaryAction === 'preload'
+												? 'Precargar modpack'
+												: contextPrimaryAction === 'countdown'
+													? 'Esperando estreno'
+													: contextPrimaryAction === 'download'
+														? 'Descargar modpack'
+														: contextPrimaryAction === 'repair'
+															? 'Reparar instancia'
+															: contextPrimaryAction === 'update'
+																? 'Actualizar modpack'
+																: 'Jugar'
 						}}
 					</span>
 				</button>
@@ -964,6 +1185,24 @@ onUnmounted(() => {
 						/>
 					</svg>
 					<span>Ir a la carpeta de la instancia</span>
+				</button>
+				<button
+					type="button"
+					class="instance-menu-item"
+					:disabled="!isServerInstalled(contextMenu.server) || runningServerIds[contextMenu.server.id] || isDownloading"
+					@click="handleContextMoveModpack(contextMenu.server)"
+				>
+					<svg viewBox="0 0 20 20" aria-hidden="true">
+						<path
+							d="M3 6.5A1.5 1.5 0 0 1 4.5 5H8l1.6 1.8h5.9A1.5 1.5 0 0 1 17 8.3v6.2a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-8ZM7.5 11.5h5m0 0-2-2m2 2-2 2"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.6"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+						/>
+					</svg>
+					<span>Mover a otra unidad o carpeta</span>
 				</button>
 				<div class="instance-menu-divider" />
 				<button

@@ -6,13 +6,15 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http'
 import { openPath, openUrl } from '@tauri-apps/plugin-opener'
-import { useQuery } from '@tanstack/vue-query'
-import { instanceListQueryOptions } from '@/pages/instance/query-options'
+import { useQuery, useQueryClient } from '@tanstack/vue-query'
+import { instanceKeys, instanceListQueryOptions } from '@/pages/instance/query-options'
+import DigitalCountdown from '@/components/ui/DigitalCountdown.vue'
 import {
 	useDr3shLauncher,
 	getAccentColor,
 	getContrastTextColor,
 	type Dr3shServer,
+	type Dr3shVersion,
 	getServerPreviewImages,
 	getStageImageUrl,
 	getThumbnailUrl,
@@ -22,16 +24,20 @@ import {
 	formatLoaderName,
 	deleteConfirmModal,
 	pendingInstallServer,
+	pendingMoveServer,
 	requestDeleteConfirm,
+	requestMoveModpack,
 	closeDeleteConfirm,
 	loginOfflineAccount,
 	loginMicrosoftAccount,
 	switchActiveAccount,
 	removeSavedAccount,
 	refreshAccount,
+	formatServerCountdownShort,
 } from '@/composables/use-dr3sh-launcher'
 import {
 	useDr3shDownloader,
+	initDr3shBackendState,
 	installedVersionsMap,
 	getInstalledVersion,
 	hasServerOrRuntimeUpdate,
@@ -43,6 +49,14 @@ import {
 	getDiagnosticsText,
 	openLogsFolder,
 	acknowledgeMigrationNotice,
+	preloadStatusesMap,
+	refreshPreloadStatus,
+	clearPreloadStatus,
+	lockPreloadedModpack,
+	activatePreloadForServer,
+	resolveUnifiedModpackAction,
+	deletingServerIds,
+	markServerDeleting,
 	type Dr3shLastError,
 } from '@/composables/use-dr3sh-downloader'
 import { run, kill as killInstance, remove, get_full_path, edit as editInstance } from '@/helpers/instance'
@@ -97,8 +111,10 @@ const {
 	hasActiveGameRunning,
 	parseReleaseDateMs,
 	getRealNowMs,
+	globalNowMs,
 } = useDr3shLauncher()
 
+const queryClient = useQueryClient()
 const instancesQuery = useQuery(instanceListQueryOptions())
 const instances = computed(() => instancesQuery.data.value ?? [])
 
@@ -163,7 +179,68 @@ interface InstallLocationState {
 }
 
 const installLocationModal = ref<InstallLocationState | null>(null)
-const defaultInstancesBaseDir = ref<string>('AppData\\Roaming\\Dr3shLauncher\\instances')
+const launcherDirectories = ref<{
+	instances_dir: string
+	shared_meta_dir: string
+	app_data_dir: string
+}>({
+	instances_dir: '%APPDATA%\\com.dr3sh.launcher\\profiles',
+	shared_meta_dir: '%APPDATA%\\com.dr3sh.launcher\\meta',
+	app_data_dir: '%APPDATA%\\com.dr3sh.launcher',
+})
+const defaultInstancesBaseDir = ref<string>('%APPDATA%\\com.dr3sh.launcher\\profiles')
+
+interface MoveModpackState {
+	server: Dr3shServer
+	instanceId: string
+	currentPath: string
+	isCurrentlyCustom: boolean
+	mode: 'default' | 'custom'
+	customFolder: string
+	moving: boolean
+}
+
+const moveModpackModal = ref<MoveModpackState | null>(null)
+
+async function openMoveModpackModal(server: Dr3shServer) {
+	if (!server || isDownloading.value || busy.value) return
+	const inst = findInstanceForServer(server)
+	if (!inst?.id) {
+		showToast('El modpack debe estar instalado localmente para poder moverlo.')
+		return
+	}
+	try {
+		const procs = await get_by_instance_id(inst.id)
+		if (Array.isArray(procs) && procs.length > 0) {
+			showToast('No puedes mover un modpack mientras está en ejecución. Ciérralo primero.', 4500)
+			return
+		}
+	} catch {}
+
+	let currentPath = getInstalledFolder(server.id) || ''
+	if (!currentPath) {
+		currentPath = (await get_full_path(inst.id).catch(() => '')) || ''
+	}
+	const normCurrent = currentPath.replace(/\//g, '\\').toLowerCase()
+	const isCurrentlyCustom =
+		Boolean(normCurrent) && !normCurrent.includes('\\com.dr3sh.launcher\\profiles\\')
+
+	moveModpackModal.value = {
+		server,
+		instanceId: inst.id,
+		currentPath: currentPath || `${launcherDirectories.value.instances_dir}\\${server.title}`,
+		isCurrentlyCustom,
+		mode: isCurrentlyCustom ? 'default' : 'custom',
+		customFolder: '',
+		moving: false,
+	}
+}
+
+watch(pendingMoveServer, (srv) => {
+	if (!srv) return
+	pendingMoveServer.value = null
+	void openMoveModpackModal(srv)
+})
 
 watch(pendingInstallServer, (srv) => {
 	if (!srv) return
@@ -207,6 +284,14 @@ function handleIndexEscapeKeydown(e: KeyboardEvent) {
 		e.preventDefault()
 		e.stopImmediatePropagation()
 		installLocationModal.value = null
+		return
+	}
+	if (moveModpackModal.value) {
+		if (!moveModpackModal.value.moving) {
+			e.preventDefault()
+			e.stopImmediatePropagation()
+			moveModpackModal.value = null
+		}
 		return
 	}
 	if (deleteConfirmModal.value) {
@@ -856,7 +941,7 @@ async function handleCopyCurrentLog() {
 
 async function handleCopySupportReport() {
 	try {
-		const appVer = await getVersion().catch(() => '3.3.0')
+		const appVer = await getVersion().catch(() => '3.4.1')
 		const srvName = selectedServer.value?.title || logsModalInstanceName.value || 'Sin seleccionar'
 		const instVer = selectedInstalledVersion.value || 'Desconocida'
 		const latestVer = selectedVersion.value?.version || 'Desconocida'
@@ -907,7 +992,7 @@ async function handleSendSupportReport(
 	if (sendingSupportReport.value) return
 	sendingSupportReport.value = true
 	try {
-		const appVersion = await getVersion().catch(() => '3.3.0')
+		const appVersion = await getVersion().catch(() => '3.4.1')
 		const server = selectedServer.value?.title || logsModalInstanceName.value || 'Sin seleccionar'
 		const installedVersion = selectedInstalledVersion.value || 'No instalado'
 		const latestVersion = selectedVersion.value?.version || '?'
@@ -1047,9 +1132,12 @@ async function checkRunningState() {
 	}
 }
 
+let healthCheckSeq = 0
+
 async function checkSelectedInstanceHealth() {
+	const seq = ++healthCheckSeq
 	const srv = selectedServer.value
-	if (!srv) {
+	if (!srv || deletingServerIds.value[srv.id]) {
 		selectedInstanceHealth.value = { healthy: true, needs_repair: false, reason: null }
 		return
 	}
@@ -1071,7 +1159,11 @@ async function checkSelectedInstanceHealth() {
 			serverId: srv.id,
 			fallbackInstancePath: fallbackPath || null,
 		})
-		if (selectedServer.value?.id === srv.id) {
+		if (
+			seq === healthCheckSeq &&
+			selectedServer.value?.id === srv.id &&
+			!deletingServerIds.value[srv.id]
+		) {
 			selectedInstanceHealth.value = {
 				healthy: Boolean(res?.healthy),
 				needs_repair: Boolean(res?.needs_repair),
@@ -1079,7 +1171,7 @@ async function checkSelectedInstanceHealth() {
 			}
 		}
 	} catch {
-		if (selectedServer.value?.id === srv.id) {
+		if (seq === healthCheckSeq && selectedServer.value?.id === srv.id) {
 			selectedInstanceHealth.value = { healthy: true, needs_repair: false, reason: null }
 		}
 	}
@@ -1098,32 +1190,17 @@ watch(
 	{ immediate: true },
 )
 
-// Live countdown clock & Preload state
-interface PreloadStatusDto {
-	preloaded: boolean
-	version?: string | null
-	release_date?: string | null
-	locked_mods_count: number
-}
-
-const preloadStatus = ref<PreloadStatusDto>({
-	preloaded: false,
-	version: null,
-	release_date: null,
-	locked_mods_count: 0,
+const preloadStatus = computed(() => {
+	const sid = selectedServer.value?.id
+	return (
+		(sid ? preloadStatusesMap.value[sid] : null) ?? {
+			preloaded: false,
+			version: null,
+			release_date: null,
+			locked_mods_count: 0,
+		}
+	)
 })
-
-async function refreshPreloadStatus(serverId?: string) {
-	if (!serverId) {
-		preloadStatus.value = { preloaded: false, version: null, release_date: null, locked_mods_count: 0 }
-		return
-	}
-	try {
-		preloadStatus.value = await invoke<PreloadStatusDto>('dr3sh_get_preload_state', { serverId })
-	} catch {
-		preloadStatus.value = { preloaded: false, version: null, release_date: null, locked_mods_count: 0 }
-	}
-}
 
 watch(
 	() => selectedServer.value?.id,
@@ -1149,24 +1226,6 @@ watch(
 	{ immediate: true },
 )
 
-const countdownNow = ref(getRealNowMs())
-let countdownInterval: ReturnType<typeof setInterval> | null = null
-
-onMounted(() => {
-	countdownInterval = setInterval(() => {
-		if (!isPowerSaving.value && (selectedServer.value?.release_date || isDeveloper.value)) {
-			countdownNow.value = getRealNowMs()
-		}
-	}, 1000)
-})
-
-onUnmounted(() => {
-	if (countdownInterval) {
-		clearInterval(countdownInterval)
-		countdownInterval = null
-	}
-})
-
 const titleLogoFailed = ref(false)
 const titleLogoLoaded = ref(false)
 const titleLogoImgRef = ref<HTMLImageElement | null>(null)
@@ -1186,33 +1245,21 @@ watch(
 const isCountdownActive = computed(() => {
 	if (!selectedServer.value?.release_date) return false
 	const target = parseReleaseDateMs(selectedServer.value.release_date)
-	return !isNaN(target) && target > countdownNow.value
+	return !isNaN(target) && target > globalNowMs.value
 })
 
 const isPreloadWindowOpen = computed(() => {
 	const srv = selectedServer.value
 	if (!srv?.release_date || !srv.preload_hours_before || srv.preload_hours_before <= 0) return false
 	const target = parseReleaseDateMs(srv.release_date)
-	if (isNaN(target) || target <= countdownNow.value) return false
+	if (isNaN(target) || target <= globalNowMs.value) return false
 	const windowStart = target - srv.preload_hours_before * 3600_000
-	return countdownNow.value >= windowStart
+	return globalNowMs.value >= windowStart
 })
 
 const countdownShortLabel = computed(() => {
 	const rawDate = selectedServer.value?.release_date || preloadStatus.value?.release_date
-	if (!rawDate) return ''
-	const target = parseReleaseDateMs(rawDate)
-	if (isNaN(target) || target <= countdownNow.value) return ''
-	const diffSec = Math.floor((target - countdownNow.value) / 1000)
-	const days = Math.floor(diffSec / 86400)
-	const hours = Math.floor((diffSec % 86400) / 3600)
-	const mins = Math.floor((diffSec % 3600) / 60)
-	const secs = diffSec % 60
-	const pad = (n: number) => String(n).padStart(2, '0')
-	if (days > 0) {
-		return `${days}d ${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`
-	}
-	return `${pad(hours)}:${pad(mins)}:${pad(secs)}`
+	return formatServerCountdownShort(rawDate, globalNowMs.value)
 })
 
 const countdownLabel = computed(() => {
@@ -1220,28 +1267,27 @@ const countdownLabel = computed(() => {
 	return `Inicio del server en ${countdownShortLabel.value}`
 })
 
-const buttonAction = computed<
-	'running' | 'repair' | 'play' | 'update' | 'download' | 'maintenance' | 'disabled' | 'countdown' | 'preload' | 'preloaded' | 'activate'
->(() => {
-	if (isDeveloper.value && debugPreview.value.forceButtonAction !== 'auto') {
-		return debugPreview.value.forceButtonAction
-	}
-	if (maintenanceMode.value && !isDeveloper.value) return 'maintenance'
-	if (selectedServer.value?.disabled && !isDeveloper.value) return 'disabled'
-	if (isCountdownActive.value && !isDeveloper.value) {
-		if (preloadStatus.value.preloaded) return 'preloaded'
-		if (isPreloadWindowOpen.value && !isInstalled.value) return 'preload'
-		return 'countdown'
-	}
-	if (preloadStatus.value.preloaded && !isInstalled.value) {
-		return 'play'
-	}
-	if (isSelectedRunning.value) return 'running'
-	if (selectedInstanceHealth.value.needs_repair) return 'repair'
-	if (!isInstalled.value) return 'download'
-	if (hasUpdate.value) return 'update'
-	return 'play'
-})
+const buttonAction = computed(() =>
+	resolveUnifiedModpackAction({
+		server: selectedServer.value,
+		isDeveloper: Boolean(isDeveloper.value),
+		maintenanceMode: Boolean(maintenanceMode.value),
+		nowMs: globalNowMs.value,
+		isInstalled: Boolean(isInstalled.value),
+		isRunning: Boolean(isSelectedRunning.value),
+		needsRepair: Boolean(selectedInstanceHealth.value.needs_repair),
+		hasUpdate: Boolean(hasUpdate.value),
+		preloadStatus: preloadStatus.value,
+		forceMaintenance: Boolean(debugPreview.value.forceMaintenance),
+		forceButtonAction: debugPreview.value.forceButtonAction,
+	}),
+)
+
+const heroButtonStateKey = computed(() =>
+	isDownloading.value && currentServerId.value === selectedServer.value?.id
+		? 'downloading'
+		: buttonAction.value,
+)
 
 const buttonLabel = computed(() => {
 	if (buttonAction.value === 'maintenance') {
@@ -1435,12 +1481,31 @@ watch(
 	{ immediate: true },
 )
 
+async function refreshLauncherDirectories() {
+	try {
+		const dirs = await invoke<{
+			instances_dir: string
+			shared_meta_dir: string
+			app_data_dir: string
+		}>('dr3sh_get_launcher_directories')
+		if (dirs?.instances_dir) {
+			launcherDirectories.value = dirs
+			defaultInstancesBaseDir.value = dirs.instances_dir
+		}
+	} catch {}
+}
+
+const effectiveDefaultInstancesDir = computed(
+	() => settingsDefaultInstancesDir.value.trim() || launcherDirectories.value.instances_dir,
+)
+
 async function loadLauncherSettings() {
 	try {
 		const [s, maxMemKib, jres] = await Promise.all([
 			getSettings().catch(() => null),
 			get_max_memory().catch(() => null),
 			get_java_versions().catch(() => null),
+			refreshLauncherDirectories(),
 		])
 		if (maxMemKib && typeof maxMemKib === 'number') {
 			const mb = maxMemKib > 131072 ? Math.round(maxMemKib / 1024) : Math.round(maxMemKib)
@@ -1629,26 +1694,10 @@ async function handleSelectDefaultInstancesDir() {
 
 async function handleOpenStorageFolder(kind: 'instances' | 'shared' | 'data') {
 	try {
-		if (kind === 'instances' && settingsDefaultInstancesDir.value) {
-			await openPath(settingsDefaultInstancesDir.value)
-			return
-		}
-		if (matchingInstance.value) {
-			const full = await get_full_path(matchingInstance.value.id)
-			if (full) {
-				const parentIdx = Math.max(full.lastIndexOf('\\'), full.lastIndexOf('/'))
-				const baseInstances = parentIdx > 0 ? full.slice(0, parentIdx) : full
-				if (kind === 'instances') {
-					await openPath(baseInstances)
-					return
-				}
-				const rootIdx = Math.max(baseInstances.lastIndexOf('\\'), baseInstances.lastIndexOf('/'))
-				const appRoot = rootIdx > 0 ? baseInstances.slice(0, rootIdx) : baseInstances
-				await openPath(appRoot)
-				return
-			}
-		}
-		await openInstanceFolder()
+		await invoke('dr3sh_open_storage_folder', {
+			kind,
+			customPath: kind === 'instances' ? settingsDefaultInstancesDir.value.trim() || null : null,
+		})
 	} catch (e: any) {
 		showToast(`No se pudo abrir la carpeta: ${e?.message || e}`)
 	}
@@ -1697,7 +1746,7 @@ async function handleMicrosoftLogin() {
 // First-launch account onboarding state
 const showFirstLaunchAccountModal = ref(false)
 const firstLaunchAccountMode = ref<'choose' | 'offline'>('choose')
-const firstLaunchOfflineNickname = ref('Player')
+const firstLaunchOfflineNickname = ref('')
 
 async function handleFirstLaunchChooseMicrosoft() {
 	showFirstLaunchAccountModal.value = false
@@ -1707,11 +1756,11 @@ async function handleFirstLaunchChooseMicrosoft() {
 
 function handleFirstLaunchChooseOffline() {
 	firstLaunchAccountMode.value = 'offline'
-	firstLaunchOfflineNickname.value = 'Player'
+	firstLaunchOfflineNickname.value = ''
 }
 
 async function handleFirstLaunchSubmitOffline() {
-	const name = (firstLaunchOfflineNickname.value || '').trim() || 'Player'
+	const name = (firstLaunchOfflineNickname.value || '').trim()
 	if (!OFFLINE_USERNAME_REGEX.test(name)) {
 		showToast('El nombre offline debe tener entre 3 y 16 caracteres (solo letras, números y _).')
 		return
@@ -1726,14 +1775,6 @@ async function handleFirstLaunchSubmitOffline() {
 		showToast(`Error al configurar cuenta: ${e?.message || e}`)
 	} finally {
 		busy.value = false
-	}
-}
-
-function handleFirstLaunchClose() {
-	showFirstLaunchAccountModal.value = false
-	localStorage.setItem('dr3sh.first_launch_done', 'true')
-	if (!activeAccount.value) {
-		void loginOfflineAccount('Player').catch(() => {})
 	}
 }
 
@@ -1785,13 +1826,10 @@ onMounted(async () => {
 	void loadLauncherSettings()
 	window.addEventListener('click', closeInstanceMenu)
 
-	// First-launch account onboarding prompt
-	const hasPromptedAccount = localStorage.getItem('dr3sh.first_launch_done')
-	if (!hasPromptedAccount) {
-		const rawLastUser = localStorage.getItem('dr3sh.last_username')
-		if (!rawLastUser && (!activeAccount.value || activeAccount.value.name === 'Player' || activeAccount.value.name === 'fkdr3sh')) {
-			showFirstLaunchAccountModal.value = true
-		}
+	// First-launch / missing-account onboarding prompt
+	await refreshAccount()
+	if (!activeAccount.value) {
+		showFirstLaunchAccountModal.value = true
 	}
 
 	// Gallery auto-advance every 3.8s unless hovered or zoomed (resettable on manual interaction)
@@ -1929,48 +1967,14 @@ onUnmounted(() => {
 	stopLogsPolling()
 })
 
-const activatingPreloadPromises = new Map<string, Promise<boolean>>()
-
 async function activatePreloadIfNeeded(srv: Dr3shServer, ver: Dr3shVersion): Promise<boolean> {
-	const existing = activatingPreloadPromises.get(srv.id)
-	if (existing) return existing
-
-	const task = (async () => {
-		try {
-			await invoke('dr3sh_activate_preload', {
-				serverId: srv.id,
-				versionRef: {
-					id: ver.id,
-					version: ver.version,
-					download_url: ver.link,
-					manifest_url: ver.manifest,
-					game_version: ver.minecraft_version || srv.minecraft_version,
-					loader: ver.mod_loader || srv.mod_loader,
-					loader_version: ver.mod_loader_version || srv.mod_loader_version,
-					sha256: ver.sha256,
-					size_mb: ver.size_mb,
-					server_name: srv.title,
-					icon_url: srv.logo_square || srv.logo || srv.image || null,
-					patch: ver.patch || null,
-				},
-				expectedReleaseDate: srv.release_date || null,
-				bypassGate: Boolean(isDeveloper.value),
-			})
-			addOwned(srv.id)
-			await refreshPreloadStatus(srv.id)
-			await instancesQuery.refetch()
-			await checkSelectedInstanceHealth()
-			return true
-		} catch (e: any) {
-			console.warn('Auto-activate preload failed:', e)
-			return false
-		} finally {
-			activatingPreloadPromises.delete(srv.id)
-		}
-	})()
-
-	activatingPreloadPromises.set(srv.id, task)
-	return task
+	const ok = await activatePreloadForServer(srv, ver, Boolean(isDeveloper.value))
+	if (ok) {
+		addOwned(srv.id)
+		await instancesQuery.refetch()
+		await checkSelectedInstanceHealth()
+	}
+	return ok
 }
 
 watch(
@@ -2038,14 +2042,7 @@ async function handlePlayOrInstall() {
 				version: ver,
 				bypassGate: true,
 				onSuccess: async (done) => {
-					await invoke('dr3sh_lock_preload', {
-						serverId: srv.id,
-						instanceId: done.instance_id,
-						instanceDir: done.instance_path,
-						version: done.version || ver.version || '1.0.0',
-						releaseDate: srv.release_date || null,
-					})
-					await refreshPreloadStatus(srv.id)
+					await lockPreloadedModpack({ server: srv, version: ver, done })
 					await instancesQuery.refetch()
 					showToast(`¡${srv.title} precargado y protegido! Se activará en 1 segundo al estrenarse.`, 5500)
 				},
@@ -2109,11 +2106,16 @@ async function handlePlayOrInstall() {
 			if (!activeAccount.value) {
 				await refreshAccount()
 			}
+			if (!activeAccount.value) {
+				showFirstLaunchAccountModal.value = true
+				showToast('Debes configurar una cuenta antes de jugar.')
+				return
+			}
 			if (selectedServer.value) {
 				await invoke('dr3sh_prepare_launch', {
 					serverId: selectedServer.value.id,
-					isOffline: !activeAccount.value?.isMicrosoft,
-					offlineUsername: activeAccount.value?.name || 'Player',
+					isOffline: !activeAccount.value.isMicrosoft,
+					offlineUsername: activeAccount.value.name,
 					bypassGate: Boolean(isDeveloper.value),
 				})
 				const savedFolder = getInstalledFolder(selectedServer.value.id)
@@ -2189,16 +2191,7 @@ async function handlePlayOrInstall() {
 			busy.value = false
 		}
 	} else if (selectedServer.value) {
-		// Open Install Location Modal (AppData vs Custom drive)
-		if (matchingInstance.value?.id) {
-			try {
-				const p = await get_full_path(matchingInstance.value.id)
-				if (p) {
-					const idx = p.lastIndexOf('\\')
-					if (idx > 0) defaultInstancesBaseDir.value = p.slice(0, idx)
-				}
-			} catch {}
-		}
+		await refreshLauncherDirectories()
 		installLocationModal.value = {
 			server: selectedServer.value,
 			mode: 'default',
@@ -2240,6 +2233,54 @@ async function browseCustomFolder() {
 		}
 	} catch (e) {
 		console.warn('Error selecting custom folder:', e)
+	}
+}
+
+async function browseMoveCustomFolder() {
+	try {
+		const selected = await openDialog({
+			directory: true,
+			multiple: false,
+			title: `Seleccionar destino para mover ${moveModpackModal.value?.server.title || 'el modpack'}`,
+		})
+		if (selected && moveModpackModal.value) {
+			moveModpackModal.value.mode = 'custom'
+			moveModpackModal.value.customFolder = String(selected)
+		}
+	} catch (e) {
+		console.warn('Error selecting destination folder:', e)
+	}
+}
+
+async function confirmMoveModpack() {
+	if (!moveModpackModal.value || moveModpackModal.value.moving) return
+	const modal = moveModpackModal.value
+	if (modal.mode === 'custom' && !modal.customFolder.trim()) {
+		showToast('Selecciona una carpeta de destino válida.')
+		return
+	}
+	modal.moving = true
+	busy.value = true
+	try {
+		const newPath = await invoke<string>('dr3sh_move_modpack_instance', {
+			serverId: modal.server.id,
+			serverTitle: modal.server.title,
+			instanceId: modal.instanceId,
+			targetMode: modal.mode,
+			customDir: modal.mode === 'custom' ? modal.customFolder.trim() : null,
+		})
+		await initDr3shBackendState()
+		await instancesQuery.refetch()
+		await checkSelectedInstanceHealth()
+		moveModpackModal.value = null
+		showToast(`¡${modal.server.title} se movió correctamente a ${newPath}!`, 5500)
+	} catch (err: any) {
+		openErrorDiagnosticsModal(err)
+	} finally {
+		if (moveModpackModal.value) {
+			moveModpackModal.value.moving = false
+		}
+		busy.value = false
 	}
 }
 
@@ -2293,12 +2334,15 @@ async function confirmInstallLocation() {
 		}
 
 		const existingInst = findInstanceForServer(server)
+		const defaultBaseOverride = settingsDefaultInstancesDir.value.trim() || undefined
+		const resolvedCustomFolder =
+			mode === 'custom' ? customFolder : defaultBaseOverride
 
 		await downloadAndInstallModpack({
 			server,
 			version: ver,
 			matchingInstanceId: existingInst?.id,
-			customFolder: mode === 'custom' ? customFolder : undefined,
+			customFolder: resolvedCustomFolder,
 			bypassGate: Boolean(isDeveloper.value),
 			onSuccess: async () => {
 				if (testingMode.value && !isDeveloper.value) {
@@ -2332,12 +2376,17 @@ async function openInstanceFolder() {
 		: null
 	if (customPath) {
 		try {
-			await openPath(customPath)
+			await invoke('dr3sh_open_storage_folder', { kind: 'custom', customPath })
 			return
 		} catch {}
 	}
 	if (matchingInstance.value) {
 		try {
+			const full = await get_full_path(matchingInstance.value.id).catch(() => null)
+			if (full) {
+				await invoke('dr3sh_open_storage_folder', { kind: 'custom', customPath: full })
+				return
+			}
 			await showInstanceInFolder(matchingInstance.value.id)
 		} catch (e: any) {
 			console.error('Failed to open instance folder:', e)
@@ -2391,18 +2440,28 @@ async function handleExecuteDeleteConfirm() {
 
 	closeDeleteConfirm()
 
+	markServerDeleting(server.id, true)
+	selectedInstanceHealth.value = { healthy: true, needs_repair: false, reason: null }
+
 	try {
 		busy.value = true
 		const savedCustomFolder = getInstalledFolder(server.id)
-		const inst = findInstanceForServer(server)
-		if (inst) {
-			await remove(inst.id)
-		}
-		await invoke('dr3sh_cleanup_deleted_instance', {
-			serverId: server.id,
-			customFolder: savedCustomFolder || null,
-		}).catch(() => {})
+		const targetInst = findInstanceForServer(server)
 		removeInstalledVersion(server.id)
+		clearPreloadStatus(server.id)
+
+		await invoke('dr3sh_uninstall_modpack', {
+			serverId: server.id,
+			instanceId: targetInst?.id || null,
+			customFolder: savedCustomFolder || null,
+		})
+
+		if (targetInst?.id) {
+			queryClient.setQueryData(instanceKeys.lists(), (old: any[] | undefined) =>
+				Array.isArray(old) ? old.filter((i) => i.id !== targetInst.id) : old,
+			)
+		}
+
 		if (mode === 'pack-remove') {
 			removeOwned(server.id)
 			showToast(`Modpack "${server.title}" eliminado del launcher.`)
@@ -2413,6 +2472,7 @@ async function handleExecuteDeleteConfirm() {
 	} catch (e: any) {
 		showToast(`Error al eliminar: ${e?.message || e}`)
 	} finally {
+		markServerDeleting(server.id, false)
 		busy.value = false
 	}
 }
@@ -2546,7 +2606,7 @@ const filteredMarketServers = computed(() => {
 						<svg viewBox="0 0 20 20" aria-hidden="true">
 							<rect x="4.5" y="4.5" width="11" height="11" rx="2" fill="currentColor" />
 						</svg>
-						<span>{{ killingInstance ? 'Cerrando Minecraft...' : 'Matar proceso de Minecraft' }}</span>
+						<span>{{ killingInstance ? 'Forzando cierre...' : 'Forzar cierre' }}</span>
 					</button>
 
 					<button
@@ -2594,6 +2654,18 @@ const filteredMarketServers = computed(() => {
 							<path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h4.2l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z" />
 						</svg>
 						<span>Ir a la carpeta de la instancia</span>
+					</button>
+
+					<button
+						type="button"
+						class="instance-menu-item"
+						:disabled="!isInstalled || isSelectedRunning || busy || isDownloading"
+						@click="requestMoveModpack(selectedServer); closeInstanceMenu()"
+					>
+						<svg viewBox="0 0 20 20" aria-hidden="true">
+							<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H8l1.6 1.8h5.9A1.5 1.5 0 0 1 17 8.3v6.2a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-8ZM7.5 11.5h5m0 0-2-2m2 2-2 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+						</svg>
+						<span>Mover a otra unidad o carpeta</span>
 					</button>
 
 					<div class="instance-menu-divider" />
@@ -2952,78 +3024,117 @@ const filteredMarketServers = computed(() => {
 
 			<!-- Botón Gigante Jugar Ahora / Matar Proceso -->
 			<div class="hero-action-buttons">
-				<button
-					type="button"
-					class="hero-play-button"
-					:class="[`action-${buttonAction}`, { 'is-running': buttonAction === 'running', 'is-disabled-server': buttonAction === 'disabled', 'is-countdown': buttonAction === 'countdown' || buttonAction === 'preloaded', 'is-preload': buttonAction === 'preload' }]"
-					:disabled="busy || isDownloading || buttonAction === 'running' || buttonAction === 'disabled' || buttonAction === 'countdown' || buttonAction === 'preloaded'"
-					:title="buttonAction === 'repair' && selectedInstanceHealth.reason ? selectedInstanceHealth.reason : undefined"
-					@click="handlePlayOrInstall"
-				>
-					<template v-if="buttonAction === 'running'">
-						<span class="running-dot-indicator" aria-hidden="true" />
-					</template>
-					<svg
-						v-else-if="buttonAction === 'repair'"
-						viewBox="0 0 20 20"
-						aria-hidden="true"
-						class="play-btn-icon"
-					>
-						<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l2-2a5.5 5.5 0 0 1-7.4 7.4l-6.2 6.2a1.8 1.8 0 0 1-2.6-2.6l6.2-6.2a5.5 5.5 0 0 1 7.4-7.4l-2.4 1.6Z" fill="currentColor" stroke="none" />
-					</svg>
-					<svg
-						v-else-if="buttonAction === 'update'"
-						viewBox="0 0 20 20"
-						aria-hidden="true"
-						class="play-btn-icon"
-					>
-						<path d="M10 15V5m0 0-4 4m4-4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-					</svg>
-					<svg
-						v-else-if="buttonAction === 'download'"
-						viewBox="0 0 20 20"
-						aria-hidden="true"
-						class="play-btn-icon"
-					>
-						<path d="M10 3.5v9m0 0-3.5-3.5M10 12.5 13.5 9M4 15.5h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-					</svg>
-					<svg
-						v-else-if="buttonAction === 'countdown'"
-						viewBox="0 0 20 20"
-						aria-hidden="true"
-						class="play-btn-icon"
-					>
-						<circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
-						<polyline points="10 6 10 10 13 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-					</svg>
-					<svg
-						v-else-if="buttonAction === 'disabled'"
-						viewBox="0 0 20 20"
-						aria-hidden="true"
-						class="play-btn-icon"
-					>
-						<circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
-						<line x1="5" y1="5" x2="15" y2="15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-					</svg>
-					<svg v-else viewBox="0 0 20 20" aria-hidden="true" class="play-btn-icon">
-						<path d="M6 4.5 15.5 10 6 15.5V4.5Z" fill="currentColor" stroke="none" />
-					</svg>
-					<span>{{ buttonLabel }}</span>
-				</button>
+				<div class="hero-play-btn-slot">
+					<Transition :name="isPowerSaving ? '' : 'dr3sh-btn-state-fade'">
+						<button
+							:key="heroButtonStateKey"
+							type="button"
+							class="hero-play-button"
+							:class="[`action-${buttonAction}`, { 'is-running': buttonAction === 'running', 'is-disabled-server': buttonAction === 'disabled', 'is-countdown': buttonAction === 'countdown' || buttonAction === 'preloaded', 'is-preload': buttonAction === 'preload' }]"
+							:disabled="busy || isDownloading || buttonAction === 'running' || buttonAction === 'disabled' || buttonAction === 'countdown' || buttonAction === 'preloaded' || buttonAction === 'maintenance'"
+							:title="buttonAction === 'repair' && selectedInstanceHealth.reason ? selectedInstanceHealth.reason : undefined"
+							@click="handlePlayOrInstall"
+						>
+							<template v-if="buttonAction === 'running'">
+								<span class="running-dot-indicator" aria-hidden="true" />
+							</template>
+							<svg
+								v-else-if="buttonAction === 'repair'"
+								viewBox="0 0 20 20"
+								aria-hidden="true"
+								class="play-btn-icon"
+							>
+								<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l2-2a5.5 5.5 0 0 1-7.4 7.4l-6.2 6.2a1.8 1.8 0 0 1-2.6-2.6l6.2-6.2a5.5 5.5 0 0 1 7.4-7.4l-2.4 1.6Z" fill="currentColor" stroke="none" />
+							</svg>
+							<svg
+								v-else-if="buttonAction === 'update'"
+								viewBox="0 0 20 20"
+								aria-hidden="true"
+								class="play-btn-icon"
+							>
+								<path d="M10 15V5m0 0-4 4m4-4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+							</svg>
+							<svg
+								v-else-if="buttonAction === 'download' || buttonAction === 'preload'"
+								viewBox="0 0 20 20"
+								aria-hidden="true"
+								class="play-btn-icon"
+							>
+								<path d="M10 3.5v9m0 0-3.5-3.5M10 12.5 13.5 9M4 15.5h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+							</svg>
+							<svg
+								v-else-if="buttonAction === 'preloaded'"
+								viewBox="0 0 20 20"
+								aria-hidden="true"
+								class="play-btn-icon"
+							>
+								<rect x="4.5" y="9" width="11" height="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.8" />
+								<path d="M7 9V6.5a3 3 0 0 1 6 0V9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+							</svg>
+							<svg
+								v-else-if="buttonAction === 'countdown'"
+								viewBox="0 0 20 20"
+								aria-hidden="true"
+								class="play-btn-icon"
+							>
+								<circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
+								<polyline points="10 6 10 10 13 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+							</svg>
+							<svg
+								v-else-if="buttonAction === 'maintenance'"
+								viewBox="0 0 20 20"
+								aria-hidden="true"
+								class="play-btn-icon"
+							>
+								<path d="M10 2.5 3.5 5.5v4.8c0 4.1 2.8 7.6 6.5 8.7 3.7-1.1 6.5-4.6 6.5-8.7V5.5L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+								<path d="M10 7v4m0 3h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+							</svg>
+							<svg
+								v-else-if="buttonAction === 'disabled'"
+								viewBox="0 0 20 20"
+								aria-hidden="true"
+								class="play-btn-icon"
+							>
+								<circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
+								<line x1="5" y1="5" x2="15" y2="15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+							</svg>
+							<svg v-else viewBox="0 0 20 20" aria-hidden="true" class="play-btn-icon">
+								<path d="M6 4.5 15.5 10 6 15.5V4.5Z" fill="currentColor" stroke="none" />
+							</svg>
+							<span
+								v-if="buttonAction === 'countdown' && countdownShortLabel && !isDownloading"
+								class="hero-btn-label"
+							>
+								<span>Inicio del server en</span>
+								<DigitalCountdown :value="countdownShortLabel" />
+							</span>
+							<span
+								v-else-if="buttonAction === 'preloaded' && countdownShortLabel && !isDownloading"
+								class="hero-btn-label"
+							>
+								<span>Precargado · Empieza en</span>
+								<DigitalCountdown :value="countdownShortLabel" />
+							</span>
+							<span v-else class="hero-btn-label">{{ buttonLabel }}</span>
+						</button>
+					</Transition>
+				</div>
 
-				<button
-					v-if="buttonAction === 'running'"
-					type="button"
-					class="hero-kill-button"
-					:disabled="killingInstance"
-					title="Forzar cierre del proceso de Minecraft"
-					@click="handleKillRunningInstance"
-				>
-					<svg viewBox="0 0 20 20" aria-hidden="true" class="play-btn-icon">
-						<rect x="4.5" y="4.5" width="11" height="11" rx="2" fill="currentColor" />
-					</svg>
-					<span>{{ killingInstance ? 'CERRANDO...' : 'MATAR PROCESO' }}</span>
-				</button>
+				<Transition :name="isPowerSaving ? '' : 'dr3sh-btn-state-fade'">
+					<button
+						v-if="buttonAction === 'running'"
+						type="button"
+						class="hero-kill-button"
+						:disabled="killingInstance"
+						title="Forzar cierre del proceso de Minecraft"
+						@click="handleKillRunningInstance"
+					>
+						<svg viewBox="0 0 20 20" aria-hidden="true" class="play-btn-icon">
+							<rect x="4.5" y="4.5" width="11" height="11" rx="2" fill="currentColor" />
+						</svg>
+						<span>{{ killingInstance ? 'CERRANDO...' : 'MATAR PROCESO' }}</span>
+					</button>
+				</Transition>
 			</div>
 		</div>
 		</div>
@@ -3824,7 +3935,7 @@ const filteredMarketServers = computed(() => {
 						<input
 							class="settings-input"
 							readonly
-							:value="settingsDefaultInstancesDir || 'Por defecto: %APPDATA%\\Dr3shLauncher\\instances'"
+							:value="settingsDefaultInstancesDir || `Por defecto: ${launcherDirectories.instances_dir}`"
 							placeholder="Ruta estándar del sistema"
 						/>
 						<button
@@ -3846,7 +3957,7 @@ const filteredMarketServers = computed(() => {
 					>
 						<div>
 							<b>Carpeta de instancias</b>
-							<small>Mundos, mods, resourcepacks y opciones de cada modpack</small>
+							<small>{{ effectiveDefaultInstancesDir }}</small>
 						</div>
 						<span>Abrir carpeta</span>
 					</button>
@@ -3858,7 +3969,7 @@ const filteredMarketServers = computed(() => {
 					>
 						<div>
 							<b>Carpeta de Java y assets compartidos</b>
-							<small>Runtimes de Java descargados, librerías y recursos de Minecraft</small>
+							<small>{{ launcherDirectories.shared_meta_dir }}</small>
 						</div>
 						<span>Abrir carpeta</span>
 					</button>
@@ -3870,7 +3981,7 @@ const filteredMarketServers = computed(() => {
 					>
 						<div>
 							<b>Carpeta de datos de Dr3sh App</b>
-							<small>Configuración general, cachés y respaldos del launcher</small>
+							<small>{{ launcherDirectories.app_data_dir }}</small>
 						</div>
 						<span>Abrir carpeta</span>
 					</button>
@@ -3929,7 +4040,7 @@ const filteredMarketServers = computed(() => {
 						</p>
 						<div class="install-option-path-preview">
 							<span>Ruta:</span>
-							<code>{{ defaultInstancesBaseDir }}\{{ installLocationModal.server.title }}</code>
+							<code>{{ effectiveDefaultInstancesDir }}\{{ installLocationModal.server.title }}</code>
 						</div>
 					</div>
 				</div>
@@ -4016,6 +4127,136 @@ const filteredMarketServers = computed(() => {
 		</div>
 	</div>
 
+	<div
+		v-if="moveModpackModal"
+		class="confirm-modal-backdrop"
+		role="dialog"
+		aria-modal="true"
+		@click="!moveModpackModal.moving && (moveModpackModal = null)"
+	>
+		<div class="install-location-modal-box" @click.stop>
+			<div class="install-location-modal-header">
+				<div class="install-modal-icon-wrap" aria-hidden="true">
+					<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+						<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
+						<path d="M9 13h6m0 0-2.5-2.5M15 13l-2.5 2.5" />
+					</svg>
+				</div>
+				<div>
+					<h3>Mover {{ moveModpackModal.server.title }}</h3>
+					<p class="confirm-modal-target">
+						Ubicación actual: {{ moveModpackModal.currentPath }}
+					</p>
+				</div>
+			</div>
+
+			<div class="install-location-options">
+				<div
+					class="install-option-card"
+					:class="{ selected: moveModpackModal.mode === 'default' }"
+					@click="!moveModpackModal.moving && (moveModpackModal.mode = 'default')"
+				>
+					<div class="install-option-radio">
+						<div class="radio-dot" :class="{ checked: moveModpackModal.mode === 'default' }" />
+					</div>
+					<div class="install-option-content">
+						<div class="install-option-title-row">
+							<b>Ubicación predeterminada (AppData)</b>
+							<span class="install-badge-default">Estándar</span>
+						</div>
+						<p class="install-option-desc">
+							Mover los archivos locales del modpack a la carpeta estándar de perfiles del launcher.
+						</p>
+						<div class="install-option-path-preview">
+							<span>Destino:</span>
+							<code>{{ launcherDirectories.instances_dir }}\{{ moveModpackModal.server.title }}</code>
+						</div>
+					</div>
+				</div>
+
+				<div
+					class="install-option-card"
+					:class="{ selected: moveModpackModal.mode === 'custom' }"
+					@click="!moveModpackModal.moving && (moveModpackModal.mode = 'custom')"
+				>
+					<div class="install-option-radio">
+						<div class="radio-dot" :class="{ checked: moveModpackModal.mode === 'custom' }" />
+					</div>
+					<div class="install-option-content">
+						<div class="install-option-title-row">
+							<b>Otra unidad o carpeta personalizada</b>
+							<span class="install-badge-custom">Disco externo / secundario</span>
+						</div>
+						<p class="install-option-desc">
+							Elige cualquier disco NTFS o directorio de tu PC. Se moverán tus mundos, mods y configuraciones.
+						</p>
+						<div class="install-custom-picker-row" @click.stop>
+							<input
+								v-model="moveModpackModal.customFolder"
+								type="text"
+								spellcheck="false"
+								class="install-folder-input"
+								:disabled="moveModpackModal.moving"
+								placeholder="Ej: D:\Juegos\Minecraft o usa Examinar..."
+								@focus="moveModpackModal.mode = 'custom'"
+								@input="moveModpackModal.mode = 'custom'"
+							/>
+							<button
+								type="button"
+								class="install-browse-btn"
+								:disabled="moveModpackModal.moving"
+								@click="browseMoveCustomFolder"
+							>
+								<svg viewBox="0 0 20 20" aria-hidden="true" class="w-4 h-4 fill-none stroke-current" stroke-width="1.8">
+									<path
+										d="M2.5 5.5A1.5 1.5 0 0 1 4 4h4.2l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z"
+										stroke-linecap="round"
+										stroke-linejoin="round"
+									/>
+								</svg>
+								<span>Examinar</span>
+							</button>
+						</div>
+						<div v-if="moveModpackModal.customFolder.trim()" class="install-final-path-alert">
+							<svg viewBox="0 0 20 20" fill="currentColor">
+								<path
+									fill-rule="evenodd"
+									d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z"
+									clip-rule="evenodd"
+								/>
+							</svg>
+							<span>
+								Se moverá a:
+								<strong>
+									{{ moveModpackModal.customFolder.trim().replace(/[\\/]$/, '') }}\{{ moveModpackModal.server.title }}
+								</strong>
+							</span>
+						</div>
+					</div>
+				</div>
+			</div>
+
+			<div class="install-location-actions">
+				<button
+					type="button"
+					class="confirm-modal-cancel-btn"
+					:disabled="moveModpackModal.moving"
+					@click="moveModpackModal = null"
+				>
+					Cancelar
+				</button>
+				<button
+					type="button"
+					class="install-modal-confirm-btn"
+					:disabled="moveModpackModal.moving || (moveModpackModal.mode === 'custom' && !moveModpackModal.customFolder.trim())"
+					@click="confirmMoveModpack"
+				>
+					{{ moveModpackModal.moving ? 'Moviendo archivos...' : 'Mover modpack' }}
+				</button>
+			</div>
+		</div>
+	</div>
+
 	<!-- 2. Delete / Remove Confirmation Modal -->
 	<div
 		v-if="deleteConfirmModal"
@@ -4069,6 +4310,7 @@ const filteredMarketServers = computed(() => {
 				<button
 					type="button"
 					class="confirm-modal-delete-btn"
+					:class="{ 'is-counting': deleteConfirmModal.secondsLeft > 0 }"
 					:disabled="deleteConfirmModal.secondsLeft > 0 || busy"
 					@click="handleExecuteDeleteConfirm"
 				>
@@ -4280,7 +4522,7 @@ const filteredMarketServers = computed(() => {
 					v-model="firstLaunchOfflineNickname"
 					type="text"
 					class="first-launch-input"
-					placeholder="Player"
+					placeholder="Tu nombre de usuario"
 					maxlength="16"
 					autofocus
 					@keydown.enter.prevent="handleFirstLaunchSubmitOffline"
@@ -4302,16 +4544,6 @@ const filteredMarketServers = computed(() => {
 						Continuar
 					</button>
 				</div>
-			</div>
-
-			<div v-if="firstLaunchAccountMode === 'choose'" class="first-launch-footer">
-				<button
-					type="button"
-					class="first-launch-skip-btn"
-					@click="handleFirstLaunchClose"
-				>
-					Jugar como "Player" por ahora
-				</button>
 			</div>
 		</div>
 	</div>

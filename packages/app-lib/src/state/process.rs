@@ -119,8 +119,10 @@ pub(crate) async fn kill_pid_tree(pid: u32) {
             let _ = cmd.output();
         })
         .await;
+        return;
     }
 
+    #[cfg(not(target_os = "windows"))]
     let _ = tokio::task::spawn_blocking(move || {
         let sys_pid = sysinfo::Pid::from_u32(pid);
         let mut system = sysinfo::System::new();
@@ -547,15 +549,18 @@ impl ProcessManager {
     }
 
     pub async fn kill(&self, id: Uuid) -> crate::Result<()> {
-        let pid = self
-            .processes
-            .get(&id)
-            .and_then(|process| process.child.id());
+        let pid = {
+            let mut process = self.processes.get_mut(&id);
+            if let Some(ref mut proc_entry) = process {
+                let pid = proc_entry.child.id();
+                let _ = proc_entry.child.start_kill();
+                pid
+            } else {
+                None
+            }
+        };
         if let Some(pid) = pid {
             kill_pid_tree(pid).await;
-        }
-        if let Some(mut process) = self.processes.get_mut(&id) {
-            let _ = process.child.kill().await;
         }
 
         Ok(())

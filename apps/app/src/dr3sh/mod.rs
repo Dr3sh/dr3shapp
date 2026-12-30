@@ -43,7 +43,8 @@ use crate::dr3sh::manifest::{
 use crate::dr3sh::preflight::{
     ensure_safe_junction, ensure_single_entry_user_deletable,
     ensure_user_deletable_permissions, is_launcher_owned_dir, is_reparse_point,
-    remove_junction_link_only, run_preflight, sanitize_instance_folder_name,
+    relocate_instance_directory, remove_junction_link_only, run_preflight,
+    sanitize_instance_folder_name,
 };
 use crate::dr3sh::state::{
     cancel_operation, complete_operation, get_all_server_states, get_cached_remote_gate,
@@ -685,14 +686,60 @@ pub async fn verify_remote_gate(server_id: &str, bypass_gate: bool) -> Result<()
         return check_cached_gate_fallback(server_id);
     };
 
-    let servers_opt = body.get("servers").and_then(|s| s.as_object());
-    let Some(servers) = servers_opt else {
+    if body
+        .get("maintenance_mode")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let msg = body
+            .get("maintenance_message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("El launcher se encuentra en modo mantenimiento y optimización.");
+        return Err(Dr3shError::unknown(msg.to_string()));
+    }
+
+    let srv_opt = body.get("servers").and_then(|servers_val| {
+        if let Some(arr) = servers_val.as_array() {
+            arr.iter()
+                .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(server_id))
+        } else if let Some(obj) = servers_val.as_object() {
+            obj.get(server_id)
+        } else {
+            None
+        }
+    });
+    let Some(srv) = srv_opt else {
         return Ok(());
     };
 
-    let Some(srv) = servers.get(server_id) else {
-        return Ok(());
-    };
+    if srv
+        .get("disabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let msg = srv
+            .get("disabled_message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Este modpack no se encuentra disponible actualmente.");
+        return Err(Dr3shError::unknown(msg.to_string()));
+    }
+
+    if let Some(rd) = srv.get("release_date").and_then(|v| v.as_str()) {
+        if let Some(release_ms) = parse_release_timestamp_ms(rd) {
+            let now_ms = server_now
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or_else(|| Utc::now().timestamp_millis());
+            if now_ms < release_ms {
+                return Err(Dr3shError::unknown(
+                    "Este modpack aún no está disponible hasta la hora de inicio del servidor.",
+                ));
+            }
+        }
+    }
 
     let status = srv
         .get("status")
@@ -2625,14 +2672,30 @@ pub fn evaluate_instance_health(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let has_install_record = st
+    let has_state_record = st
         .installed_version
         .as_deref()
         .is_some_and(|v| !v.trim().is_empty())
-        || state_path.is_some()
-        || fallback_path.is_some();
+        || state_path.is_some();
 
-    if !has_install_record {
+    let has_valid_fallback_dir = fallback_path.is_some_and(|fp| {
+        let p = std::path::Path::new(fp);
+        p.is_dir()
+            && (p.join(".dr3sh").join("instance_marker.json").is_file()
+                || p.join(".dr3sh_instance").is_file())
+    });
+
+    if st.state == ServerInstallState::NotInstalled && !has_state_record && !has_valid_fallback_dir
+    {
+        return InstanceHealthStatus {
+            healthy: false,
+            needs_repair: false,
+            reason: None,
+            resolved_path: None,
+        };
+    }
+
+    if !has_state_record && !has_valid_fallback_dir {
         return InstanceHealthStatus {
             healthy: false,
             needs_repair: false,
@@ -3056,49 +3119,50 @@ pub async fn dr3sh_link_existing_instance(
     Ok(true)
 }
 
-#[tauri::command]
-pub fn dr3sh_cleanup_deleted_instance(
-    app: tauri::AppHandle,
-    server_id: Option<String>,
-    custom_folder: Option<String>,
-) {
+fn resolve_profiles_dir_sync() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let profiles_dir = PathBuf::from(appdata)
+        PathBuf::from(appdata)
             .join("com.dr3sh.launcher")
-            .join("profiles");
-        if let Ok(entries) = fs::read_dir(&profiles_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if !p.exists() && is_reparse_point(&p) {
-                    let _ = remove_junction_link_only(&p);
-                }
+            .join("profiles")
+    } else {
+        launcher_data_dir().join("profiles")
+    }
+}
+
+fn sweep_dangling_profile_junctions(profiles_dir: &PathBuf) {
+    if let Ok(entries) = fs::read_dir(profiles_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.exists() && is_reparse_point(&p) {
+                let _ = remove_junction_link_only(&p);
             }
         }
     }
+}
 
-    if let Some(ref sid) = server_id {
-        update_server_state(Some(&app), sid, |st| {
-            st.state = ServerInstallState::NotInstalled;
-            st.installed_version = None;
-            st.instance_id = None;
-            st.instance_path = None;
-            st.marker_written = false;
-            st.last_error = None;
-        });
+fn remove_custom_instance_dir(folder: &str, profiles_dir: &PathBuf) {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        return;
     }
-
-    if let Some(folder) = custom_folder
-        .as_ref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+    let p = PathBuf::from(trimmed);
+    if is_reparse_point(&p) {
+        let _ = remove_junction_link_only(&p);
+        return;
+    }
+    if p.parent()
+        .is_some_and(|parent| preflight::paths_equal_case_insensitive(parent, profiles_dir))
     {
-        let p = PathBuf::from(folder);
-        if is_reparse_point(&p) {
-            let _ = remove_junction_link_only(&p);
-            return;
+        if p.exists() {
+            ensure_user_deletable_permissions(&p);
+            let _ = fs::remove_dir_all(&p);
         }
-        if let Ok(canon) = p.canonicalize() {
-            if canon.components().count() >= 3 && is_launcher_owned_dir(&canon) {
+        return;
+    }
+    if let Ok(canon) = p.canonicalize() {
+        if canon.components().count() >= 3 && is_launcher_owned_dir(&canon) {
+            ensure_user_deletable_permissions(&canon);
+            if fs::remove_dir_all(&canon).is_err() {
                 let backup_name = format!(
                     "{}.deleted_{}",
                     canon
@@ -3111,12 +3175,107 @@ pub fn dr3sh_cleanup_deleted_instance(
                 if let Some(parent) = backup_dest.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                if fs::rename(&canon, &backup_dest).is_err() {
-                    let _ = fs::remove_dir_all(&canon);
-                }
+                let _ = fs::rename(&canon, &backup_dest);
             }
         }
     }
+}
+
+#[tauri::command]
+pub fn dr3sh_cleanup_deleted_instance(
+    app: tauri::AppHandle,
+    server_id: Option<String>,
+    custom_folder: Option<String>,
+) {
+    let profiles_dir = resolve_profiles_dir_sync();
+    sweep_dangling_profile_junctions(&profiles_dir);
+
+    if let Some(ref sid) = server_id {
+        update_server_state(Some(&app), sid, |st| {
+            st.state = ServerInstallState::NotInstalled;
+            st.installed_version = None;
+            st.instance_id = None;
+            st.instance_path = None;
+            st.marker_written = false;
+            st.last_error = None;
+            st.active_op_id = None;
+        });
+
+        let preload_dir = preload_root_dir().join(sid);
+        if preload_dir.exists() {
+            ensure_user_deletable_permissions(&preload_dir);
+            let _ = fs::remove_dir_all(&preload_dir);
+        }
+    }
+
+    if let Some(folder) = custom_folder {
+        remove_custom_instance_dir(&folder, &profiles_dir);
+    }
+}
+
+#[tauri::command]
+pub async fn dr3sh_uninstall_modpack(
+    app: tauri::AppHandle,
+    server_id: String,
+    instance_id: Option<String>,
+    custom_folder: Option<String>,
+) -> Result<(), String> {
+    let prev_state = get_server_state(&server_id);
+    let effective_inst_id = instance_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| prev_state.instance_id.clone());
+    let effective_custom = custom_folder
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| prev_state.instance_path.clone());
+
+    update_server_state(Some(&app), &server_id, |st| {
+        st.state = ServerInstallState::NotInstalled;
+        st.installed_version = None;
+        st.instance_id = None;
+        st.instance_path = None;
+        st.marker_written = false;
+        st.last_error = None;
+        st.active_op_id = None;
+    });
+
+    let profiles_dir = State::get()
+        .await
+        .ok()
+        .map(|s| s.directories.instances_dir())
+        .unwrap_or_else(resolve_profiles_dir_sync);
+
+    if let Some(ref iid) = effective_inst_id {
+        if let Ok(Some(inst)) = theseus::instance::get(iid).await {
+            let folder_name = inst.instance.path.clone();
+            let _ = theseus::instance::unwatch_instance(&folder_name).await;
+            let link_dir = profiles_dir.join(&folder_name);
+            if is_reparse_point(&link_dir) {
+                let _ = remove_junction_link_only(&link_dir);
+            }
+            let _ = theseus::instance::remove(iid).await;
+            if link_dir.exists() {
+                ensure_user_deletable_permissions(&link_dir);
+                let _ = fs::remove_dir_all(&link_dir);
+            }
+        } else {
+            let _ = theseus::instance::remove(iid).await;
+        }
+    }
+
+    if let Some(folder) = effective_custom {
+        remove_custom_instance_dir(&folder, &profiles_dir);
+    }
+
+    let preload_dir = preload_root_dir().join(&server_id);
+    if preload_dir.exists() {
+        ensure_user_deletable_permissions(&preload_dir);
+        let _ = fs::remove_dir_all(&preload_dir);
+    }
+
+    sweep_dangling_profile_junctions(&profiles_dir);
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3228,15 +3387,41 @@ pub async fn dr3sh_lock_preload(
     release_date: Option<String>,
 ) -> Result<PreloadStatus, Dr3shErrorPayload> {
     let op_id = new_op_id();
-    let src_dir = PathBuf::from(instance_dir.trim());
-    if !src_dir.exists() {
-        return Err(
-            Dr3shError::unknown("No se encontró la carpeta descargada para bloquear la precarga.")
-                .to_payload(&op_id, "PRELOAD"),
-        );
+    let mut resolved_src_dir = PathBuf::from(instance_dir.trim());
+    if instance_dir.trim().is_empty() || !resolved_src_dir.exists() {
+        if let Some(state_path) = get_server_state(&server_id).instance_path {
+            let candidate = PathBuf::from(state_path.trim());
+            if candidate.exists() {
+                resolved_src_dir = candidate;
+            }
+        }
+    }
+    if (!resolved_src_dir.exists() || instance_dir.trim().is_empty()) && !instance_id.trim().is_empty()
+    {
+        if let (Ok(state), Ok(Some(inst))) =
+            (State::get().await, theseus::instance::get(instance_id.trim()).await)
+        {
+            let candidate = state.directories.instances_dir().join(&inst.instance.path);
+            if candidate.exists() {
+                resolved_src_dir = candidate;
+            }
+        }
     }
 
-    let original_folder_name = src_dir
+    if !resolved_src_dir.exists() {
+        let msg = "No se encontró la carpeta descargada para bloquear la precarga.";
+        tracing::error!(%server_id, %instance_id, "dr3sh_lock_preload failed: {msg}");
+        log_event(
+            Some(&op_id),
+            "PRELOAD",
+            "ERROR",
+            msg,
+            &[("server_id", server_id.clone()), ("instance_id", instance_id.clone())],
+        );
+        return Err(Dr3shError::unknown(msg).to_payload(&op_id, "PRELOAD"));
+    }
+
+    let original_folder_name = resolved_src_dir
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
@@ -3245,17 +3430,59 @@ pub async fn dr3sh_lock_preload(
 
     let _ = theseus::instance::unwatch_instance(&original_folder_name).await;
 
+    let src_dir = if is_reparse_point(&resolved_src_dir) {
+        let link_target = fs::read_link(&resolved_src_dir).ok().map(|p| {
+            PathBuf::from(
+                p.to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .to_string(),
+            )
+        });
+        let _ = remove_junction_link_only(&resolved_src_dir);
+        link_target
+            .filter(|p| p.exists())
+            .unwrap_or(resolved_src_dir)
+    } else {
+        resolved_src_dir
+    };
+
     let dest_dir = preload_root_dir().join(&server_id);
     if dest_dir.exists() {
+        ensure_user_deletable_permissions(&dest_dir);
         let _ = fs::remove_dir_all(&dest_dir);
     }
 
-    fs::rename(&src_dir, &dest_dir).map_err(|e| {
-        Dr3shError::unknown(format!("No se pudo mover la precarga a la zona protegida: {e}"))
-            .to_payload(&op_id, "PRELOAD")
-    })?;
+    if let Err(rename_err) = transaction::rename_with_lock_retries(&src_dir, &dest_dir) {
+        let src_c = src_dir.clone();
+        let dst_c = dest_dir.clone();
+        let copy_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            copy_dir_recursive(&src_c, &dst_c)?;
+            ensure_user_deletable_permissions(&src_c);
+            let _ = fs::remove_dir_all(&src_c);
+            Ok(())
+        })
+        .await;
 
-    let _ = theseus::instance::remove(&instance_id).await;
+        let copy_failed = match copy_res {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+
+        if let Some(copy_err) = copy_failed {
+            let msg = format!(
+                "No se pudo mover la precarga a la zona protegida ({:?}): {}",
+                rename_err, copy_err
+            );
+            tracing::error!(%server_id, "dr3sh_lock_preload failed: {msg}");
+            log_event(Some(&op_id), "PRELOAD", "ERROR", &msg, &[]);
+            return Err(Dr3shError::unknown(msg).to_payload(&op_id, "PRELOAD"));
+        }
+    }
+
+    if !instance_id.trim().is_empty() {
+        let _ = theseus::instance::remove(instance_id.trim()).await;
+    }
 
     let mods_dir = dest_dir.join("mods");
     let mut locked_mods: HashMap<String, String> = HashMap::new();
@@ -3462,6 +3689,201 @@ pub async fn dr3sh_activate_preload(
         summary: None,
         error: None,
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct LauncherDirectoriesDto {
+    pub instances_dir: String,
+    pub shared_meta_dir: String,
+    pub app_data_dir: String,
+}
+
+async fn resolve_launcher_directories() -> (PathBuf, PathBuf, PathBuf) {
+    if let Ok(state) = State::get().await {
+        (
+            state.directories.instances_dir(),
+            state.directories.metadata_dir(),
+            state.directories.settings_dir.clone(),
+        )
+    } else {
+        let base = launcher_data_dir();
+        (base.join("profiles"), base.join("meta"), base)
+    }
+}
+
+#[tauri::command]
+pub async fn dr3sh_get_launcher_directories() -> LauncherDirectoriesDto {
+    let (instances_dir, shared_meta_dir, app_data_dir) = resolve_launcher_directories().await;
+    LauncherDirectoriesDto {
+        instances_dir: instances_dir.to_string_lossy().to_string(),
+        shared_meta_dir: shared_meta_dir.to_string_lossy().to_string(),
+        app_data_dir: app_data_dir.to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn dr3sh_open_storage_folder(
+    app: tauri::AppHandle,
+    kind: String,
+    custom_path: Option<String>,
+) -> Result<String, String> {
+    let (instances_dir, shared_meta_dir, app_data_dir) = resolve_launcher_directories().await;
+    let trimmed_custom = custom_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let target_dir = match kind.as_str() {
+        "instances" => trimmed_custom.map(PathBuf::from).unwrap_or(instances_dir),
+        "shared" => shared_meta_dir,
+        "data" => app_data_dir,
+        "custom" => PathBuf::from(trimmed_custom.ok_or_else(|| "Ruta personalizada vacía.".to_string())?),
+        _ => return Err(format!("Tipo de directorio desconocido: {kind}")),
+    };
+
+    if kind == "custom" {
+        if !target_dir.exists() {
+            return Err(format!(
+                "La carpeta no existe: {}",
+                target_dir.to_string_lossy()
+            ));
+        }
+    } else if !target_dir.exists() {
+        fs::create_dir_all(&target_dir).map_err(|e| {
+            format!(
+                "No se pudo crear la carpeta {}: {e}",
+                target_dir.to_string_lossy()
+            )
+        })?;
+    }
+
+    let _ = app.fs_scope().allow_directory(&target_dir, true);
+    let target_str = target_dir.to_string_lossy().to_string();
+    app.opener()
+        .open_path(target_str.clone(), None::<&str>)
+        .map_err(|e| e.to_string())?;
+    Ok(target_str)
+}
+
+#[tauri::command]
+pub async fn dr3sh_move_modpack_instance(
+    app: tauri::AppHandle,
+    server_id: String,
+    server_title: String,
+    instance_id: String,
+    target_mode: String,
+    custom_dir: Option<String>,
+) -> Result<String, Dr3shErrorPayload> {
+    let op_id = new_op_id();
+    if is_instance_locked(&server_id) {
+        return Err(Dr3shError::unknown(
+            "La instancia tiene una operación en curso. Espera a que termine antes de moverla.",
+        )
+        .to_payload(&op_id, "MOVE"));
+    }
+
+    let lock = get_instance_lock(&server_id);
+    let _guard = lock.lock().await;
+
+    if let Ok(procs) = theseus::process::get_by_instance_id(&instance_id).await {
+        if !procs.is_empty() {
+            return Err(Dr3shError::unknown(
+                "No puedes mover el modpack mientras Minecraft está en ejecución. Ciérralo primero.",
+            )
+            .to_payload(&op_id, "MOVE"));
+        }
+    }
+
+    let inst = theseus::instance::get(&instance_id)
+        .await
+        .map_err(|e| Dr3shError::unknown(e.to_string()).to_payload(&op_id, "MOVE"))?
+        .ok_or_else(|| {
+            Dr3shError::unknown("No se encontró la instancia local en la base de datos.")
+                .to_payload(&op_id, "MOVE")
+        })?;
+
+    let state = State::get()
+        .await
+        .map_err(|e| Dr3shError::unknown(e.to_string()).to_payload(&op_id, "MOVE"))?;
+    let instances_root = state.directories.instances_dir();
+    let link_path = instances_root.join(&inst.instance.path);
+
+    let desired_custom: Option<PathBuf> = if target_mode == "default" {
+        None
+    } else {
+        let raw_custom = custom_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Dr3shError::unknown("Selecciona una carpeta de destino válida.")
+                    .to_payload(&op_id, "MOVE")
+            })?;
+        let base = PathBuf::from(raw_custom);
+        let sanitized_folder = sanitize_instance_folder_name(&server_title)
+            .map_err(|e| e.to_payload(&op_id, "MOVE"))?;
+        let target = if base
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(&sanitized_folder))
+            || base.join(".dr3sh").is_dir()
+            || base.join(".dr3sh_instance").is_file()
+            || base.join("mods").is_dir()
+        {
+            base
+        } else {
+            base.join(&sanitized_folder)
+        };
+        if preflight::paths_equal_case_insensitive(&target, &link_path) {
+            None
+        } else {
+            Some(target)
+        }
+    };
+
+    let inst_folder_name = inst.instance.path.clone();
+    if !inst_folder_name.is_empty() {
+        let _ = theseus::instance::unwatch_instance(&inst_folder_name).await;
+    }
+
+    let op_c = op_id.clone();
+    let link_c = link_path.clone();
+    let desired_c = desired_custom.clone();
+    let relocate_res = tokio::task::spawn_blocking(move || {
+        relocate_instance_directory(Some(&op_c), &link_c, desired_c.as_deref())
+    })
+    .await;
+
+    if !inst_folder_name.is_empty() {
+        let _ = theseus::instance::watch_instance(&instance_id, &inst_folder_name).await;
+    }
+
+    let final_dir = match relocate_res {
+        Ok(Ok(dir)) => dir,
+        Ok(Err(e)) => return Err(e.to_payload(&op_id, "MOVE")),
+        Err(e) => {
+            return Err(Dr3shError::unknown(format!("Error al mover instancia: {e}"))
+                .to_payload(&op_id, "MOVE"))
+        }
+    };
+
+    let _ = app.fs_scope().allow_directory(&final_dir, true);
+
+    let prev_state = get_server_state(&server_id);
+    let ver_str = prev_state
+        .installed_version
+        .unwrap_or_else(|| "1.0.0".to_string());
+    let _ = write_instance_marker(&final_dir, &server_id, &instance_id, &ver_str);
+
+    let final_str = final_dir.to_string_lossy().to_string();
+    update_server_state(Some(&app), &server_id, |st| {
+        st.instance_id = Some(instance_id.clone());
+        st.instance_path = Some(final_str.clone());
+        st.marker_written = true;
+        st.last_error = None;
+    });
+
+    Ok(final_str)
 }
 
 #[cfg(test)]

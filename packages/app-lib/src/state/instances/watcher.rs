@@ -1,7 +1,7 @@
 use crate::State;
 use crate::api::instance::CONFIG_DIRECTORY;
 use crate::event::InstancePayloadType;
-use crate::event::emit::{emit_instance, emit_warning};
+use crate::event::emit::emit_instance;
 use crate::state::{
     DirectoryInfo, InstanceInstallStage, ProjectType, attached_world_data,
 };
@@ -542,11 +542,7 @@ fn crash_task(instance_id: String, pool: SqlitePool) {
             };
 
             if instance.install_stage == InstanceInstallStage::Installed {
-                emit_warning(&format!(
-					"Instance {} has crashed! Visit the logs page to see a crash report.",
-					instance.name
-				))
-				.await?;
+                tracing::info!("Instance {} generated a crash report.", instance.name);
             }
 
             Ok::<(), crate::Error>(())

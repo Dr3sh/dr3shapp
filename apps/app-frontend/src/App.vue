@@ -32,7 +32,6 @@ import {
 	I18nDebugPanel,
 	IconButton,
 	LoadingBar,
-	NotificationPanel,
 	PopupNotificationPanel,
 	provideFileDownload,
 	provideLoadingState,
@@ -87,6 +86,8 @@ import {
 	debugPreview,
 	resetDebugPreview,
 	checkNetworkHealthTick,
+	parseReleaseDateMs,
+	getRealNowMs,
 } from '@/composables/use-dr3sh-launcher'
 import {
 	initDr3shBackendState,
@@ -286,18 +287,7 @@ const hostingIntercom = useHostingIntercom({
 
 const notificationManager = new AppNotificationManager()
 provideNotificationManager(notificationManager)
-const { handleError, addNotification } = notificationManager
-
-useAppEvent(
-	'warning',
-	(event) =>
-		addNotification({
-			title: formatMessage(messages.warning),
-			text: event.message,
-			type: 'warning',
-		}),
-	appEvents,
-)
+const { handleError } = notificationManager
 
 const popupNotificationManager = new AppPopupNotificationManager()
 providePopupNotificationManager(popupNotificationManager)
@@ -1751,9 +1741,10 @@ async function handleCommand(e) {
 
 			// Check countdown
 			if (server.release_date && !isDeveloper.value) {
-				const targetTime = new Date(server.release_date).getTime()
-				if (!isNaN(targetTime) && targetTime > Date.now()) {
-					const diffMs = targetTime - Date.now()
+				const targetTime = parseReleaseDateMs(server.release_date)
+				const nowTime = getRealNowMs()
+				if (!isNaN(targetTime) && targetTime > nowTime) {
+					const diffMs = targetTime - nowTime
 					const totalSec = Math.floor(diffMs / 1000)
 					const days = Math.floor(totalSec / 86400)
 					const hours = Math.floor((totalSec % 86400) / 3600)
@@ -2416,7 +2407,6 @@ provideAppUpdateDownloadProgress(appUpdateDownload)
 			</div>
 		</div>
 	</aside>
-	<NotificationPanel :has-sidebar="sidebarVisible" />
 	<PopupNotificationPanel :has-sidebar="sidebarVisible" />
 	<ErrorModal ref="errorModal" />
 	<MinecraftAuthErrorModal ref="minecraftAuthErrorModal" />

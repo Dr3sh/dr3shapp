@@ -126,12 +126,12 @@ async function close() {
 				class="topbar-user-badge"
 				role="button"
 				tabindex="0"
-				:title="`Sesión: ${activeAccount?.name || 'Player'} (Gestionar cuentas)`"
+				:title="activeAccount ? `Sesión: ${activeAccount.name} (Gestionar cuentas)` : 'Sin cuenta (Configurar cuenta)'"
 				style="cursor: pointer"
 				@click="onProfileClick"
 			>
 				<img :src="userAvatarUrl" alt="" class="topbar-user-avatar" @error="handleAvatarError" />
-				<span class="topbar-user-name">{{ activeAccount?.name || 'Player' }}</span>
+				<span class="topbar-user-name">{{ activeAccount?.name || 'Sin cuenta' }}</span>
 			</div>
 		</div>
 

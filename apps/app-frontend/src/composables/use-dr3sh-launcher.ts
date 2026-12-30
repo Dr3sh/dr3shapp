@@ -292,24 +292,8 @@ export const allAccounts = ref<Dr3shAccount[]>([])
 
 export async function refreshAccount() {
 	try {
-		let defaultId = await get_default_user()
-		let rawUsers = await users()
-
-		// Ensure at least one default offline account exists so launching Minecraft never fails with NotLoggedIn
-		if (!Array.isArray(rawUsers) || rawUsers.length === 0) {
-			const fallbackName = localStorage.getItem('dr3sh.last_username') || 'Player'
-			try {
-				const created = await add_offline_user(fallbackName)
-				const createdId = created?.profile?.id || created?.offline_profile?.id
-				if (createdId) {
-					await set_default_user(createdId)
-					defaultId = createdId
-				}
-				rawUsers = await users()
-			} catch (seedErr) {
-				console.warn('Could not seed initial offline account:', seedErr)
-			}
-		}
+		const defaultId = await get_default_user()
+		const rawUsers = await users()
 
 		if (Array.isArray(rawUsers) && rawUsers.length > 0) {
 			const mapped: Dr3shAccount[] = rawUsers.map((u: any) => {
@@ -317,7 +301,7 @@ export async function refreshAccount() {
 				const isMs = Boolean(u.refresh_token && u.refresh_token !== 'offline')
 				return {
 					id: prof.id || '',
-					name: prof.name || 'Player',
+					name: prof.name || '',
 					uuid: prof.id || '',
 					isMicrosoft: isMs,
 				}
@@ -334,6 +318,8 @@ export async function refreshAccount() {
 				}
 				return
 			}
+		} else {
+			allAccounts.value = []
 		}
 	} catch (e) {
 		console.warn('Error refreshing active account:', e)
@@ -1058,6 +1044,8 @@ export const connectionLostFatal = ref(false)
 export const hasActiveGameRunning = ref(false)
 export const offlineSinceMs = ref<number | null>(null)
 export const networkClockOffsetMs = ref(0)
+let hasSyncedNetworkClock = false
+export const globalNowMs = ref<number>(Date.now())
 
 export interface DebugPreviewState {
 	open: boolean
@@ -1069,11 +1057,13 @@ export interface DebugPreviewState {
 		| 'preload'
 		| 'preloaded'
 		| 'countdown'
+		| 'activate'
 		| 'play'
 		| 'update'
 		| 'repair'
 		| 'running'
 		| 'disabled'
+		| 'maintenance'
 	viewportPreset: 'auto' | 'compact' | 'standard' | 'wide'
 }
 
@@ -1099,7 +1089,6 @@ export function parseReleaseDateMs(raw?: string): number {
 	if (!raw) return NaN
 	const trimmed = raw.trim()
 	if (!trimmed) return NaN
-	// If datetime-local has no timezone offset, interpret as Venezuela UTC-4 (-04:00)
 	if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(trimmed)) {
 		return new Date(`${trimmed}-04:00`).getTime()
 	}
@@ -1110,11 +1099,51 @@ export function getRealNowMs(): number {
 	return Date.now() + networkClockOffsetMs.value
 }
 
+export function formatServerCountdownShort(
+	rawDate?: string | null,
+	nowMs = globalNowMs.value,
+): string {
+	if (!rawDate) return ''
+	const target = parseReleaseDateMs(rawDate)
+	if (isNaN(target) || target <= nowMs) return ''
+	const diffSec = Math.floor((target - nowMs) / 1000)
+	const days = Math.floor(diffSec / 86400)
+	const hours = Math.floor((diffSec % 86400) / 3600)
+	const mins = Math.floor((diffSec % 3600) / 60)
+	const secs = diffSec % 60
+	const pad = (n: number) => String(n).padStart(2, '0')
+	if (days > 0) {
+		return `${days}d ${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`
+	}
+	return `${pad(hours)}:${pad(mins)}:${pad(secs)}`
+}
+
+function applyNetworkTimeSample(netMs: number) {
+	const candidateOffset = netMs - Date.now()
+	if (!hasSyncedNetworkClock || Math.abs(candidateOffset - networkClockOffsetMs.value) > 2500) {
+		networkClockOffsetMs.value = candidateOffset
+		hasSyncedNetworkClock = true
+		globalNowMs.value = getRealNowMs()
+	}
+}
+
+if (typeof window !== 'undefined') {
+	const tickGlobalClock = () => {
+		globalNowMs.value = getRealNowMs()
+	}
+	tickGlobalClock()
+	setInterval(tickGlobalClock, 250)
+	window.addEventListener('focus', tickGlobalClock)
+	if (typeof document !== 'undefined') {
+		document.addEventListener('visibilitychange', tickGlobalClock)
+	}
+}
+
 export async function syncNetworkClock() {
 	try {
 		const netMs = await invoke<number | null>('dr3sh_get_network_time')
 		if (typeof netMs === 'number' && Number.isFinite(netMs) && netMs > 0) {
-			networkClockOffsetMs.value = netMs - Date.now()
+			applyNetworkTimeSample(netMs)
 		}
 	} catch {
 		// Ignore network clock sync failure
@@ -1126,7 +1155,7 @@ export async function checkNetworkHealthTick() {
 		try {
 			const netMs = await invoke<number | null>('dr3sh_get_network_time')
 			if (typeof netMs === 'number' && Number.isFinite(netMs) && netMs > 0) {
-				networkClockOffsetMs.value = netMs - Date.now()
+				applyNetworkTimeSample(netMs)
 				offlineSinceMs.value = null
 				isOffline.value = false
 				return
@@ -1137,7 +1166,6 @@ export async function checkNetworkHealthTick() {
 	}
 
 	if (hasActiveGameRunning.value) {
-		// Never interrupt or demand restart while Minecraft is open
 		offlineSinceMs.value = null
 		return
 	}
@@ -1151,7 +1179,6 @@ export async function checkNetworkHealthTick() {
 	}
 }
 
-// Shared modal trigger for deleting local install or removing modpack from sidebar or main page
 export interface DeleteConfirmRequest {
 	server: Dr3shServer
 	mode: 'local-only' | 'pack-remove'
@@ -1160,10 +1187,15 @@ export interface DeleteConfirmRequest {
 
 export const deleteConfirmModal = ref<DeleteConfirmRequest | null>(null)
 export const pendingInstallServer = ref<Dr3shServer | null>(null)
+export const pendingMoveServer = ref<Dr3shServer | null>(null)
 let deleteCountdownTimer: ReturnType<typeof setInterval> | null = null
 
 export function requestInstallModpack(server: Dr3shServer) {
 	pendingInstallServer.value = server
+}
+
+export function requestMoveModpack(server: Dr3shServer) {
+	pendingMoveServer.value = server
 }
 
 export function requestDeleteConfirm(server: Dr3shServer, mode: 'local-only' | 'pack-remove') {
@@ -1274,7 +1306,9 @@ export function useDr3shLauncher() {
 		launcherRefreshId,
 		deleteConfirmModal,
 		pendingInstallServer,
+		pendingMoveServer,
 		requestInstallModpack,
+		requestMoveModpack,
 		requestDeleteConfirm,
 		closeDeleteConfirm,
 		refreshAccount,
@@ -1314,6 +1348,8 @@ export function useDr3shLauncher() {
 		resetDebugPreview,
 		parseReleaseDateMs,
 		getRealNowMs,
+		globalNowMs,
+		formatServerCountdownShort,
 		syncNetworkClock,
 		checkNetworkHealthTick,
 	}

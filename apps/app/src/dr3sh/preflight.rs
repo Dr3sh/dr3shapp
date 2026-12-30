@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::dr3sh::download::{drive_root_for_path, format_bytes};
 use crate::dr3sh::errors::Dr3shError;
@@ -723,6 +723,255 @@ pub fn ensure_safe_junction(
     );
 
     Ok(())
+}
+
+/// Relocates an installed instance between AppData (`link_path`) and a custom
+/// directory (or between two custom directories), preserving NTFS junctions.
+pub fn relocate_instance_directory(
+    op_id: Option<&str>,
+    link_path: &Path,
+    desired_custom_target: Option<&Path>,
+) -> Result<PathBuf, Dr3shError> {
+    let current_physical_dir = if is_reparse_point(link_path) {
+        let raw_target = fs::read_link(link_path).map_err(|e| Dr3shError::FsPermission {
+            path: link_path.to_string_lossy().to_string(),
+            os_code: e.raw_os_error().unwrap_or(-1).to_string(),
+        })?;
+        let cleaned = raw_target
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        PathBuf::from(cleaned)
+    } else {
+        link_path.to_path_buf()
+    };
+
+    let target_physical_dir = desired_custom_target
+        .filter(|p| !paths_equal_case_insensitive(p, link_path))
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| link_path.to_path_buf());
+
+    if paths_equal_case_insensitive(&current_physical_dir, &target_physical_dir) {
+        return Ok(target_physical_dir);
+    }
+
+    if !is_reparse_point(link_path) && target_physical_dir.starts_with(&current_physical_dir) {
+        return Err(Dr3shError::unknown(
+            "No puedes mover una instancia dentro de su propia carpeta actual.",
+        ));
+    }
+    if current_physical_dir.starts_with(&target_physical_dir)
+        && !paths_equal_case_insensitive(&target_physical_dir, link_path)
+    {
+        return Err(Dr3shError::unknown(
+            "La carpeta destino contiene la ubicación actual de la instancia.",
+        ));
+    }
+
+    if !current_physical_dir.exists() {
+        return Err(Dr3shError::unknown(format!(
+            "No se encontró la carpeta actual de la instancia: {}",
+            current_physical_dir.display()
+        )));
+    }
+
+    let (src_files, src_bytes) =
+        count_files_and_bytes(&current_physical_dir).map_err(|e| Dr3shError::FsPermission {
+            path: current_physical_dir.to_string_lossy().to_string(),
+            os_code: e.raw_os_error().unwrap_or(-1).to_string(),
+        })?;
+
+    let required_bytes = src_bytes.saturating_add(64 * 1024 * 1024);
+    if let Ok((free_bytes, drive)) = get_free_disk_space(&target_physical_dir) {
+        if free_bytes < required_bytes {
+            return Err(Dr3shError::PreflightNoSpace {
+                drive,
+                required: format_bytes(required_bytes),
+                free: format_bytes(free_bytes),
+                path: target_physical_dir.to_string_lossy().to_string(),
+            });
+        }
+    }
+
+    let target_is_custom = !paths_equal_case_insensitive(&target_physical_dir, link_path);
+    if target_is_custom {
+        if !is_reparse_point(link_path) {
+            ensure_safe_junction(op_id, link_path, &target_physical_dir)?;
+            return Ok(target_physical_dir);
+        }
+
+        let link_fs = get_volume_filesystem(link_path).unwrap_or_else(|_| "UNKNOWN".to_string());
+        if !link_fs.eq_ignore_ascii_case("NTFS") {
+            return Err(Dr3shError::JunctionUnsupportedFs {
+                fs: link_fs,
+                path: link_path.to_string_lossy().to_string(),
+            });
+        }
+        let target_fs =
+            get_volume_filesystem(&target_physical_dir).unwrap_or_else(|_| "UNKNOWN".to_string());
+        if !target_fs.eq_ignore_ascii_case("NTFS") {
+            return Err(Dr3shError::JunctionUnsupportedFs {
+                fs: target_fs,
+                path: target_physical_dir.to_string_lossy().to_string(),
+            });
+        }
+
+        fs::create_dir_all(&target_physical_dir).map_err(|e| Dr3shError::FsPermission {
+            path: target_physical_dir.to_string_lossy().to_string(),
+            os_code: e.raw_os_error().unwrap_or(-1).to_string(),
+        })?;
+        let marker = target_physical_dir.join(".dr3sh_instance");
+        if !marker.exists() {
+            let _ = fs::write(&marker, b"dr3sh");
+        }
+
+        copy_dir_recursive_verified(&current_physical_dir, &target_physical_dir).map_err(|e| {
+            Dr3shError::FsPermission {
+                path: target_physical_dir.to_string_lossy().to_string(),
+                os_code: e.raw_os_error().unwrap_or(-1).to_string(),
+            }
+        })?;
+
+        if src_files > 0 {
+            let (after_files, after_bytes) =
+                count_files_and_bytes(&target_physical_dir).map_err(|e| {
+                    Dr3shError::FsPermission {
+                        path: target_physical_dir.to_string_lossy().to_string(),
+                        os_code: e.raw_os_error().unwrap_or(-1).to_string(),
+                    }
+                })?;
+            if after_files < src_files || after_bytes < src_bytes {
+                return Err(Dr3shError::unknown(format!(
+                    "La verificación al mover falló: origen=({} archivos, {} bytes), destino=({} archivos, {} bytes)",
+                    src_files, src_bytes, after_files, after_bytes
+                )));
+            }
+        }
+
+        remove_junction_link_only(link_path)?;
+        if let Err(e) = create_ntfs_junction(link_path, &target_physical_dir) {
+            let _ = create_ntfs_junction(link_path, &current_physical_dir);
+            return Err(e);
+        }
+
+        if fs::read_link(link_path).is_err() {
+            let _ = remove_junction_link_only(link_path);
+            let _ = create_ntfs_junction(link_path, &current_physical_dir);
+            return Err(Dr3shError::unknown(
+                "No se pudo verificar el enlace NTFS tras mover la instancia.",
+            ));
+        }
+
+        ensure_single_entry_user_deletable(link_path);
+        ensure_user_deletable_permissions(&target_physical_dir);
+
+        if is_launcher_owned_dir(&current_physical_dir) {
+            ensure_user_deletable_permissions(&current_physical_dir);
+            let _ = fs::remove_dir_all(&current_physical_dir);
+        }
+
+        log_event(
+            op_id,
+            "MOVE",
+            "INFO",
+            "relocated custom instance directory",
+            &[
+                ("from", current_physical_dir.to_string_lossy().to_string()),
+                ("to", target_physical_dir.to_string_lossy().to_string()),
+                ("files", src_files.to_string()),
+                ("bytes", src_bytes.to_string()),
+            ],
+        );
+
+        return Ok(target_physical_dir);
+    }
+
+    if !is_reparse_point(link_path) {
+        return Ok(link_path.to_path_buf());
+    }
+
+    let folder_name = link_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("instance");
+    let staging_path = link_path.with_file_name(format!("{}.dr3sh_moving", folder_name));
+    if staging_path.exists() && is_launcher_owned_dir(&staging_path) {
+        ensure_user_deletable_permissions(&staging_path);
+        let _ = fs::remove_dir_all(&staging_path);
+    }
+
+    copy_dir_recursive_verified(&current_physical_dir, &staging_path).map_err(|e| {
+        Dr3shError::FsPermission {
+            path: staging_path.to_string_lossy().to_string(),
+            os_code: e.raw_os_error().unwrap_or(-1).to_string(),
+        }
+    })?;
+    let _ = fs::write(staging_path.join(".dr3sh_instance"), b"dr3sh");
+
+    if src_files > 0 {
+        let (after_files, after_bytes) =
+            count_files_and_bytes(&staging_path).map_err(|e| Dr3shError::FsPermission {
+                path: staging_path.to_string_lossy().to_string(),
+                os_code: e.raw_os_error().unwrap_or(-1).to_string(),
+            })?;
+        if after_files < src_files || after_bytes < src_bytes {
+            let _ = fs::remove_dir_all(&staging_path);
+            return Err(Dr3shError::unknown(format!(
+                "La verificación al mover a AppData falló: origen=({} archivos, {} bytes), destino=({} archivos, {} bytes)",
+                src_files, src_bytes, after_files, after_bytes
+            )));
+        }
+    }
+
+    remove_junction_link_only(link_path)?;
+    let mut renamed = false;
+    let mut last_err = None;
+    for _ in 0..10 {
+        match fs::rename(&staging_path, link_path) {
+            Ok(_) => {
+                renamed = true;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+
+    if !renamed {
+        let _ = create_ntfs_junction(link_path, &current_physical_dir);
+        let os_code = last_err
+            .as_ref()
+            .and_then(|e| e.raw_os_error())
+            .unwrap_or(-1)
+            .to_string();
+        return Err(Dr3shError::FsPermission {
+            path: link_path.to_string_lossy().to_string(),
+            os_code,
+        });
+    }
+
+    ensure_user_deletable_permissions(link_path);
+    if is_launcher_owned_dir(&current_physical_dir) {
+        ensure_user_deletable_permissions(&current_physical_dir);
+        let _ = fs::remove_dir_all(&current_physical_dir);
+    }
+
+    log_event(
+        op_id,
+        "MOVE",
+        "INFO",
+        "relocated instance directory back to default AppData",
+        &[
+            ("from", current_physical_dir.to_string_lossy().to_string()),
+            ("to", link_path.to_string_lossy().to_string()),
+            ("files", src_files.to_string()),
+            ("bytes", src_bytes.to_string()),
+        ],
+    );
+
+    Ok(link_path.to_path_buf())
 }
 
 #[cfg(test)]

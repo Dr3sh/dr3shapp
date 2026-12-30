@@ -3,7 +3,44 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { get_full_path } from '@/helpers/instance'
 import { install_create_instance } from '@/helpers/install'
-import { resolveImageUrl, type Dr3shServer, type Dr3shVersion } from './use-dr3sh-launcher'
+import {
+	parseReleaseDateMs,
+	resolveImageUrl,
+	type Dr3shServer,
+	type Dr3shVersion,
+} from './use-dr3sh-launcher'
+
+export interface Dr3shDonePayload {
+	opId: string
+	serverId: string
+	ok: boolean
+	version?: string | null
+	instanceId?: string | null
+	instancePath?: string | null
+	instance_id?: string | null
+	instance_path?: string | null
+	migrationNotice?: boolean
+}
+
+export interface PreloadStatusDto {
+	preloaded: boolean
+	version?: string | null
+	release_date?: string | null
+	locked_mods_count: number
+}
+
+export type UnifiedModpackAction =
+	| 'running'
+	| 'maintenance'
+	| 'disabled'
+	| 'preloaded'
+	| 'preload'
+	| 'countdown'
+	| 'activate'
+	| 'repair'
+	| 'update'
+	| 'download'
+	| 'play'
 
 export interface DownloadProgress {
 	phase: 'idle' | 'preparing' | 'downloading' | 'verifying' | 'extracting' | 'applying' | 'finishing'
@@ -59,6 +96,19 @@ const currentOpId = ref<string | null>(null)
 const lastOperationError = ref<Dr3shLastError | null>(null)
 const serverStatesMap = ref<Record<string, Dr3shServerStateEntry>>({})
 export const installedVersionsMap = ref<Record<string, string>>({})
+export const deletingServerIds = ref<Record<string, boolean>>({})
+export const preloadStatusesMap = ref<Record<string, PreloadStatusDto>>({})
+
+export function markServerDeleting(serverId: string, active: boolean) {
+	if (!serverId) return
+	const next = { ...deletingServerIds.value }
+	if (active) {
+		next[serverId] = true
+	} else {
+		delete next[serverId]
+	}
+	deletingServerIds.value = next
+}
 
 function formatEtaUi(secs?: number | null): string {
 	if (typeof secs !== 'number' || !Number.isFinite(secs) || secs <= 0) return ''
@@ -267,13 +317,24 @@ export function findMatchingInstance(
 	instancesList: any[],
 ): any | null {
 	if (!server || !Array.isArray(instancesList) || instancesList.length === 0) return null
+	if (deletingServerIds.value[server.id]) return null
 
+	const stateEntry = serverStatesMap.value[server.id]
 	const boundId = getInstalledInstanceId(server.id)
 	if (boundId) {
 		const byBoundId = instancesList.find(
 			(inst: any) => inst.id === boundId || inst.path === boundId,
 		)
 		if (byBoundId) return byBoundId
+	}
+
+	if (
+		stateEntry &&
+		stateEntry.state === 'not_installed' &&
+		!stateEntry.installed_version &&
+		!stateEntry.instance_id
+	) {
+		return null
 	}
 
 	if (Array.isArray(server.aliases) && server.aliases.length > 0) {
@@ -286,15 +347,6 @@ export function findMatchingInstance(
 			return exactAliases.has(instName) || exactAliases.has(instPath)
 		})
 		if (matchedByAlias) {
-			const matchedId = matchedByAlias.path || matchedByAlias.id
-			if (matchedId) {
-				setInstalledVersion(
-					server.id,
-					getInstalledVersion(server.id) || server.version || '1.0.0',
-					getInstalledFolder(server.id) || undefined,
-					matchedId,
-				)
-			}
 			return matchedByAlias
 		}
 	}
@@ -387,6 +439,194 @@ export function removeInstalledVersion(serverId: string) {
 	serverStatesMap.value = nextStates
 }
 
+const EMPTY_PRELOAD_STATUS: PreloadStatusDto = {
+	preloaded: false,
+	version: null,
+	release_date: null,
+	locked_mods_count: 0,
+}
+
+export function clearPreloadStatus(serverId: string) {
+	if (!serverId) return
+	const next = { ...preloadStatusesMap.value }
+	delete next[serverId]
+	preloadStatusesMap.value = next
+}
+
+export async function refreshPreloadStatus(serverId?: string): Promise<PreloadStatusDto> {
+	if (!serverId) return EMPTY_PRELOAD_STATUS
+	try {
+		const res = await invoke<PreloadStatusDto>('dr3sh_get_preload_state', { serverId })
+		const normalized: PreloadStatusDto = {
+			preloaded: Boolean(res?.preloaded),
+			version: res?.version ?? null,
+			release_date: res?.release_date ?? null,
+			locked_mods_count: Number(res?.locked_mods_count ?? 0),
+		}
+		preloadStatusesMap.value = {
+			...preloadStatusesMap.value,
+			[serverId]: normalized,
+		}
+		return normalized
+	} catch {
+		preloadStatusesMap.value = {
+			...preloadStatusesMap.value,
+			[serverId]: EMPTY_PRELOAD_STATUS,
+		}
+		return EMPTY_PRELOAD_STATUS
+	}
+}
+
+export async function refreshAllPreloadStatuses(serversList: Dr3shServer[]): Promise<void> {
+	if (!Array.isArray(serversList) || serversList.length === 0) return
+	await Promise.all(serversList.map((srv) => refreshPreloadStatus(srv.id)))
+}
+
+export async function lockPreloadedModpack(params: {
+	server: Dr3shServer
+	version: Dr3shVersion
+	done?: Dr3shDonePayload | null
+}): Promise<PreloadStatusDto> {
+	const { server, version, done } = params
+	const resolvedInstanceId =
+		done?.instanceId || done?.instance_id || getInstalledInstanceId(server.id) || ''
+	let resolvedInstanceDir =
+		done?.instancePath || done?.instance_path || getInstalledFolder(server.id) || ''
+	if (!resolvedInstanceDir && resolvedInstanceId) {
+		resolvedInstanceDir = (await get_full_path(resolvedInstanceId).catch(() => '')) || ''
+	}
+
+	const status = await invoke<PreloadStatusDto>('dr3sh_lock_preload', {
+		serverId: server.id,
+		instanceId: resolvedInstanceId,
+		instanceDir: resolvedInstanceDir,
+		version: version.version || '1.0.0',
+		releaseDate: server.release_date || null,
+	})
+
+	removeInstalledVersion(server.id)
+	await initDr3shBackendState()
+	preloadStatusesMap.value = {
+		...preloadStatusesMap.value,
+		[server.id]: {
+			preloaded: Boolean(status?.preloaded),
+			version: status?.version ?? version.version ?? null,
+			release_date: status?.release_date ?? server.release_date ?? null,
+			locked_mods_count: Number(status?.locked_mods_count ?? 0),
+		},
+	}
+	return preloadStatusesMap.value[server.id]
+}
+
+const activatingPreloadPromises = new Map<string, Promise<boolean>>()
+
+export async function activatePreloadForServer(
+	srv: Dr3shServer,
+	ver: Dr3shVersion,
+	bypassGate: boolean,
+): Promise<boolean> {
+	const existing = activatingPreloadPromises.get(srv.id)
+	if (existing) return existing
+
+	const task = (async () => {
+		try {
+			await invoke('dr3sh_activate_preload', {
+				serverId: srv.id,
+				versionRef: {
+					id: ver.id,
+					version: ver.version,
+					download_url: ver.link,
+					manifest_url: ver.manifest,
+					game_version: ver.minecraft_version || srv.minecraft_version,
+					loader: ver.mod_loader || srv.mod_loader,
+					loader_version: ver.mod_loader_version || srv.mod_loader_version,
+					sha256: ver.sha256,
+					size_mb: ver.size_mb,
+					server_name: srv.title,
+					icon_url: srv.logo_square || srv.logo || srv.image || null,
+					patch: ver.patch || null,
+				},
+				expectedReleaseDate: srv.release_date || null,
+				bypassGate,
+			})
+			await initDr3shBackendState()
+			await refreshPreloadStatus(srv.id)
+			return true
+		} catch (e: any) {
+			console.warn('Auto-activate preload failed:', e)
+			return false
+		} finally {
+			activatingPreloadPromises.delete(srv.id)
+		}
+	})()
+
+	activatingPreloadPromises.set(srv.id, task)
+	return task
+}
+
+export function resolveUnifiedModpackAction(params: {
+	server: Dr3shServer | null | undefined
+	isDeveloper: boolean
+	maintenanceMode: boolean
+	nowMs: number
+	isInstalled: boolean
+	isRunning: boolean
+	needsRepair: boolean
+	hasUpdate: boolean
+	preloadStatus?: PreloadStatusDto | null
+	forceMaintenance?: boolean
+	forceButtonAction?: 'auto' | UnifiedModpackAction
+}): UnifiedModpackAction {
+	const {
+		server,
+		isDeveloper,
+		maintenanceMode,
+		nowMs,
+		isInstalled,
+		isRunning,
+		needsRepair,
+		hasUpdate,
+		preloadStatus,
+		forceMaintenance = false,
+		forceButtonAction = 'auto',
+	} = params
+
+	if (isDeveloper && forceButtonAction !== 'auto') {
+		return forceButtonAction
+	}
+	if ((maintenanceMode && !isDeveloper) || (isDeveloper && forceMaintenance)) {
+		return 'maintenance'
+	}
+	if (!server) return 'download'
+	if (server.disabled && !isDeveloper) {
+		return 'disabled'
+	}
+
+	if (server.release_date && !isDeveloper) {
+		const targetMs = parseReleaseDateMs(server.release_date)
+		if (!isNaN(targetMs) && targetMs > nowMs) {
+			if (preloadStatus?.preloaded || isInstalled) {
+				return 'preloaded'
+			}
+			const preloadHours = Number(server.preload_hours_before || 0)
+			if (preloadHours > 0) {
+				const windowStart = targetMs - preloadHours * 3600_000
+				if (nowMs >= windowStart) {
+					return 'preload'
+				}
+			}
+			return 'countdown'
+		}
+	}
+
+	if (isRunning) return 'running'
+	if (preloadStatus?.preloaded && !isInstalled) return 'play'
+	if (needsRepair && isInstalled) return 'repair'
+	if (!isInstalled) return 'download'
+	if (hasUpdate) return 'update'
+	return 'play'
+}
+
 export async function cancelActiveDownload(opId?: string | null) {
 	isCancelling.value = true
 	if (isDownloading.value) {
@@ -429,6 +669,33 @@ export async function reconcileOrphanedInstalledInstances(
 	try {
 		await initDr3shBackendState()
 		for (const server of serversList) {
+			if (deletingServerIds.value[server.id]) continue
+			const stEntry = serverStatesMap.value[server.id]
+			if (stEntry && stEntry.state === 'not_installed' && !stEntry.installed_version) continue
+
+			if (!getInstalledVersion(server.id) && Array.isArray(server.aliases) && server.aliases.length > 0) {
+				const exactAliases = new Set(
+					server.aliases.map((a) => String(a || '').trim().toLowerCase()).filter(Boolean),
+				)
+				const legacyInst = instancesList.find((inst: any) => {
+					const instName = String(inst.name || '').trim().toLowerCase()
+					const instPath = String(inst.path || '').trim().toLowerCase()
+					return exactAliases.has(instName) || exactAliases.has(instPath)
+				})
+				if (legacyInst) {
+					const matchedId = legacyInst.path || legacyInst.id
+					if (matchedId) {
+						setInstalledVersion(
+							server.id,
+							server.version || '1.0.0',
+							undefined,
+							matchedId,
+						)
+						changed = true
+					}
+				}
+			}
+
 			const installedVer = getInstalledVersion(server.id)
 			const savedFolder = getInstalledFolder(server.id)
 			if (!installedVer || !savedFolder) continue
@@ -497,7 +764,7 @@ export function useDr3shDownloader() {
 		version: Dr3shVersion
 		customFolder?: string | null
 		bypassGate?: boolean
-		onSuccess?: () => void
+		onSuccess?: (done: Dr3shDonePayload) => void | Promise<void>
 		onError?: (err: any) => void
 	}) {
 		const { mode, server, version, customFolder, bypassGate, onSuccess, onError } = options
@@ -749,7 +1016,30 @@ export function useDr3shDownloader() {
 				}
 			}
 
-			if (onSuccess) await onSuccess()
+			const normalizedDone: Dr3shDonePayload = {
+				...(doneResult || {}),
+				opId: doneResult?.opId || opId,
+				serverId: doneResult?.serverId || server.id,
+				ok: Boolean(doneResult?.ok ?? true),
+				instanceId:
+					doneResult?.instanceId ??
+					doneResult?.instance_id ??
+					getInstalledInstanceId(server.id),
+				instancePath:
+					doneResult?.instancePath ??
+					doneResult?.instance_path ??
+					getInstalledFolder(server.id),
+				instance_id:
+					doneResult?.instanceId ??
+					doneResult?.instance_id ??
+					getInstalledInstanceId(server.id),
+				instance_path:
+					doneResult?.instancePath ??
+					doneResult?.instance_path ??
+					getInstalledFolder(server.id),
+			}
+
+			if (onSuccess) await onSuccess(normalizedDone)
 		} catch (err: any) {
 			if (onError) onError(err)
 			throw err
@@ -774,7 +1064,7 @@ export function useDr3shDownloader() {
 		matchingInstanceId?: string | null
 		customFolder?: string | null
 		bypassGate?: boolean
-		onSuccess?: () => void
+		onSuccess?: (done: Dr3shDonePayload) => void | Promise<void>
 		onError?: (err: any) => void
 	}) {
 		return await runBackendOperation({
@@ -786,7 +1076,7 @@ export function useDr3shDownloader() {
 	async function repairModpack(options: {
 		server: Dr3shServer
 		version: Dr3shVersion
-		onSuccess?: () => void
+		onSuccess?: (done: Dr3shDonePayload) => void | Promise<void>
 		onError?: (err: any) => void
 	}) {
 		return await runBackendOperation({
